@@ -57,7 +57,39 @@ const userModel = new mongoose.Schema(
       type: String,
       enum: ["available", "busy", "away", "offline"],
       default: "available"
-    }
+    },
+    pinnedChats: [
+      {
+        _id: false,
+        userId: {
+          type: mongoose.Schema.Types.ObjectId,
+          ref: "User",
+          required: true
+        },
+        pinnedAt: {
+          type: Date,
+          default: Date.now
+        }
+      }
+    ],
+    mutedChats: [
+      {
+        _id: false,
+        userId: {
+          type: mongoose.Schema.Types.ObjectId,
+          ref: "User",
+          required: true
+        },
+        mutedUntil: {
+          type: Date,
+          default: null  // null = Muted Always; future Date = Timed Mute
+        },
+        mutedAt: {
+          type: Date,
+          default: Date.now,
+        }
+      }
+    ]
   },
   {
     timestamps: true,

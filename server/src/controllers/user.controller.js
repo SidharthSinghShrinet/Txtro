@@ -9,6 +9,7 @@ import messageModel from "../models/message.model.js";
 import { deleteObjectsFromOCI, generatePreSignedUploadUrl } from "../utils/ociStorage.util.js";
 import uploadIntentModel from "../models/uploadIntent.model.js";
 import { MAX_BIO_LENGTH, USER_STATUS_OPTIONS, VALID_USER_STATUSES } from "../constants/userStatus.js";
+import mongoose, { mongo } from "mongoose";
 
 
 //& @desc    Register a new user
@@ -121,7 +122,7 @@ const getAllUsersWithMetadata = expressAsyncHandler(async (req, res, next) => {
   const skip = (page - 1) * limit;
 
   //^ 3. PARALLEL EXECUTION: Fire all 4 queries simultaneously
-  const [users, totalUsers, conversations, unreadAggregations] = await Promise.all([
+  const [users, totalUsers, conversations, unreadAggregations, loggedInUserPrefs] = await Promise.all([
     //! Q1. Fetch only 20 users for this page (.lean() strips mongoose bloat for speed)
     userModel
       .find({ _id: { $ne: loggedInUserId } })
@@ -157,7 +158,13 @@ const getAllUsersWithMetadata = expressAsyncHandler(async (req, res, next) => {
           unreadCount: { $sum: 1 }
         }
       }
-    ])
+    ]),
+
+    //! Q5. Fetch logged-in user's private pin & mute preferences
+    userModel
+      .findById(loggedInUserId)
+      .select("pinnedChats mutedChats")
+      .lean()
   ]);
   //3. In-Memory O(1) Hash Map 
   // Instead of running slow nested loops, we map conversations by the other person's ID
@@ -172,18 +179,41 @@ const getAllUsersWithMetadata = expressAsyncHandler(async (req, res, next) => {
   // Map unread counts by conversationId for instant 0(1) Lookup
   const unreadCountMap = new Map(unreadAggregations.map((item) => [item._id.toString(), item.unreadCount]))
 
+  // Mapping Pinned Chats
+  const pinnedMap = new Map(
+    (loggedInUserPrefs?.pinnedChats || []).map((item) => [item.userId.toString(), item])
+  )
+
+  // Mapping Muted Chats
+  const mutedMap = new Map();
+  const now = new Date();
+  for (const item of loggedInUserPrefs?.mutedChats || []) {
+    if (item.mutedUntil === null || new Date(item.mutedUntil) > now) {
+      mutedMap.set(item.userId.toString(), item);
+    }
+  }
+
   //4. Merge Metadata into each user
   const userwithMetadata = users.map((user) => {
     const conv = conversationMap.get(user._id.toString());
     const unreadCount = conv ? (unreadCountMap.get(conv._id.toString()) || 0) : 0;
+    const pinEntry = pinnedMap.get(user._id.toString());
+    const muteEntry = mutedMap.get(user._id.toString());
     return {
       ...user,
       lastMessage: conv?.lastMessage || null,
       unreadCount: unreadCount,
+      isPinned: Boolean(pinEntry),
+      pinnedAt: pinEntry?.pinnedAt || null,
+      isMuted: Boolean(muteEntry),
+      mutedUntil: muteEntry?.mutedUntil ?? null
     }
   });
 
   userwithMetadata.sort((a, b) => {
+    if (a.isPinned !== b.isPinned) {
+      return a.isPinned ? -1 : 1;
+    }
     const timeA = a.lastMessage?.createdAt ? new Date(a.lastMessage.createdAt).getTime() : 0;
     const timeB = b.lastMessage?.createdAt ? new Date(b.lastMessage.createdAt).getTime() : 0;
     return timeB - timeA;
@@ -413,4 +443,86 @@ const getProfileOptions = expressAsyncHandler(async (req, res) => {
   }).send(res);
 });
 
-export { registerUser, loginUser, logoutUser, getLoggedInUser, getAllUsers, getAllUsersWithMetadata, getAvatarPreSignedUrl, updateProfile, abortAvatarUpload, getProfileOptions };
+//& @desc    Toggle pin/unpin a contact (Max 3 pinned chats, private per user)
+//& @route   POST /api/v1/users/pin/:targetUserId
+//& @access  Private
+const togglePinChat = expressAsyncHandler(async (req, res) => {
+  const loggedInUserId = req.user._id;
+  const { targetUserId } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(targetUserId)) {
+    throw new ErrorHandler(400, "Invalid User ID");
+  }
+  if (targetUserId === loggedInUserId.toString()) {
+    throw new ErrorHandler(400, "You cannot pin yourself");
+  }
+  const targetExists = await userModel.exists({ _id: targetUserId });
+  if (!targetExists) {
+    throw new ErrorHandler(404, "Contact not found");
+  };
+  const targetObjectId = new mongoose.Types.ObjectId(targetUserId);
+
+  // 1. Atomically try to UNPIN if currently pinned
+  const unpinnedDoc = await userModel.findOneAndUpdate(
+    {
+      _id: loggedInUserId,
+      "pinnedChats.userId": targetObjectId
+    },
+    {
+      $pull: { pinnedChats: { userId: targetObjectId } }
+    },
+    { new: true, select: "pinnedChats" }
+  )
+
+  let isPinned = false;
+  let pinnedAt = null;
+  // 2. If not pinned, atomically try to PIN (only if not already present AND length < 3)
+  if (!unpinnedDoc) {
+    pinnedAt = new Date();
+    const pinnedDoc = await userModel.findOneAndUpdate(
+      {
+        _id: loggedInUserId,
+        "pinnedChats.userId": { $ne: targetObjectId },
+        "pinnedChats.2": { $exists: false }  // On each request, it will check whether index 2 have some document or not. If not, then insert it.
+      },
+      {
+        $push: { pinnedChats: { userId: targetObjectId, pinnedAt } }
+      },
+      { new: true, select: "pinnedChats" }
+    );
+
+    if (!pinnedDoc) {
+      // Either max 3 reached, or a concurrent request just pinned it
+      const latestUser = await userModel
+        .findById(loggedInUserId)
+        .select("pinnedChats")
+        .lean();
+      const nowPinned = latestUser?.pinnedChats?.find((item) => item.userId.toString() === targetUserId);
+      if (nowPinned) {
+        isPinned = true;
+        pinnedAt = nowPinned.pinnedAt;
+      } else {
+        throw new ErrorHandler(400, "You can pin up to 3 chats. Unpin one first.");
+      }
+    } else {
+      isPinned = true;
+    }
+  }
+
+  // Private Multi-Device Sync (Phone <-> Laptop)
+  const mySocketIds = getReceiverSocketIds(loggedInUserId);
+  mySocketIds.forEach((sId) => {
+    io.to(sId).emit("chatPreferencesUpdated", {
+      targetUserId,
+      isPinned,
+      pinnedAt,
+    });
+  });
+
+  new ApiResponse(200, true, isPinned ? "Chat pinned" : "Chat unpinned", {
+    targetUserId,
+    isPinned,
+    pinnedAt,
+  }).send(res);
+});
+
+export { registerUser, loginUser, logoutUser, getLoggedInUser, getAllUsers, getAllUsersWithMetadata, getAvatarPreSignedUrl, updateProfile, abortAvatarUpload, getProfileOptions, togglePinChat };
