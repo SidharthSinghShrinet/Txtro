@@ -1,4 +1,4 @@
-import { io } from "../socket/socket.js";
+import { getReceiverSocketIds, io } from "../socket/socket.js";
 import userModel from "../models/user.model.js";
 import expressAsyncHandler from "express-async-handler";
 import ErrorHandler from "../utils/ErrorHandler.util.js";
@@ -9,7 +9,7 @@ import messageModel from "../models/message.model.js";
 import { deleteObjectsFromOCI, generatePreSignedUploadUrl } from "../utils/ociStorage.util.js";
 import uploadIntentModel from "../models/uploadIntent.model.js";
 import { MAX_BIO_LENGTH, USER_STATUS_OPTIONS, VALID_USER_STATUSES } from "../constants/userStatus.js";
-import mongoose, { mongo } from "mongoose";
+import mongoose from "mongoose";
 
 
 //& @desc    Register a new user
@@ -525,4 +525,144 @@ const togglePinChat = expressAsyncHandler(async (req, res) => {
   }).send(res);
 });
 
-export { registerUser, loginUser, logoutUser, getLoggedInUser, getAllUsers, getAllUsersWithMetadata, getAvatarPreSignedUrl, updateProfile, abortAvatarUpload, getProfileOptions, togglePinChat };
+
+//& @desc    Mute or unmute notifications for a contact (atomic & concurrency-safe)
+//& @route   POST /api/v1/users/mute/:targetUserId
+//& @access  Private
+const toggleMuteChat = expressAsyncHandler(async (req, res) => {
+  const loggedInUserId = req.user._id;
+  const { targetUserId } = req.params;
+  const { action, duration, mutedUntil: customMutedUntil } = req.body || {};
+
+  if (!mongoose.Types.ObjectId.isValid(targetUserId)) {
+    throw new ErrorHandler(400, "Invalid User ID");
+  }
+
+  if (targetUserId === loggedInUserId.toString()) {
+    throw new ErrorHandler(400, "You cannot mute yourself");
+  }
+
+  const targetExists = await userModel.exists({ _id: targetUserId });
+  if (!targetExists) {
+    throw new ErrorHandler(404, "Contact not found");
+  }
+
+  const targetObjectId = new mongoose.Types.ObjectId(targetUserId);
+  const now = new Date();
+
+  let isMuted = false;
+  let mutedUntil = null;
+  // Case A: Explicit unmuting the user
+  if (action === "unmute" || duration === "off") {
+    await userModel.findByIdAndUpdate(loggedInUserId,
+      {
+        $pull: { mutedChats: { userId: targetObjectId } }
+      }
+    )
+  } else if (!duration && !customMutedUntil) {
+    // Case B: Pure 1-click toggle (no duration sent) — atomically unmute if actively muted.
+    const unmutedDoc = await userModel.findOneAndUpdate(
+      {
+        _id: loggedInUserId,
+        mutedChats: {
+          $elemMatch: {
+            userId: targetObjectId,
+            $or: [{ mutedUntil: null }, { mutedUntil: { $gt: now } }]
+          }
+        }
+      },
+      {
+        $pull: { mutedChats: { userId: targetObjectId } }
+      },
+      { new: true, select: "mutedChats" }
+    )
+    if (!unmutedDoc) {
+      // Not actively muted -> atomically mute Always in a single pipeline write
+      await userModel.findOneAndUpdate(
+        { _id: loggedInUserId },
+        [
+          {
+            $set: {
+              mutedChats: {
+                $concatArrays: [
+                  {
+                    $filter: {
+                      input: { $ifNull: ["$mutedChats", []] },
+                      as: "m",
+                      cond: { $ne: ["$$m.userId", targetObjectId] }
+                    }
+                  },
+                  [{ userId: targetObjectId, mutedUntil: null, mutedAt: now }]
+                ]
+              }
+            }
+          }
+        ],
+        { new: true, updatePipeline: true }
+      )
+      isMuted = true;
+      mutedUntil = null;
+    }
+  } else {
+    // Case C: Explicit timed/always mute ("8h" | "1w" | "always" | "custom")
+    const selectedDuration = duration || "always";
+    if (selectedDuration === "8h") {
+      mutedUntil = new Date(Date.now() + 8 * 60 * 60 * 1000);
+    } else if (selectedDuration === "1w") {
+      mutedUntil = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    } else if (selectedDuration === "custom") {
+      const parseDate = new Date(customMutedUntil);
+      if (!customMutedUntil || Number.isNaN(parseDate.getTime()) || parseDate <= now) {
+        throw new ErrorHandler(400, "Please provide a valid future mute date/time");
+      }
+      mutedUntil = parseDate;
+    } else if (selectedDuration === "always") {
+      mutedUntil = null
+    } else {
+      throw new ErrorHandler(400, "Invalid mute duration");
+    }
+
+    // Single atomic pipeline write: strip any old entry + append new entry (zero duplicate window)
+    await userModel.findOneAndUpdate(
+      { _id: loggedInUserId },
+      [
+        {
+          $set: {
+            mutedChats: {
+              $concatArrays: [
+                {
+                  $filter: {
+                    input: { $ifNull: ["$mutedChats", []] },
+                    as: "m",
+                    cond: { $ne: ["$$m.userId", targetObjectId] },
+                  },
+                },
+                [{ userId: targetObjectId, mutedUntil, mutedAt: now }],
+              ],
+            },
+          },
+        },
+      ],
+      { new: true, updatePipeline: true }
+    );
+    isMuted = true;
+  }
+
+  // Private Multi-Device Sync (Phone <-> Laptop)
+  const mySocketIds = getReceiverSocketIds(loggedInUserId);
+  mySocketIds.forEach((sId) => {
+    io.to(sId).emit("chatPreferencesUpdated", {
+      targetUserId,
+      isMuted,
+      mutedUntil,
+    });
+  });
+
+  new ApiResponse(200, true, isMuted ? "Chat muted" : "Chat unmuted", {
+    targetUserId,
+    isMuted,
+    mutedUntil,
+  }).send(res);
+});
+
+export { registerUser, loginUser, logoutUser, getLoggedInUser, getAllUsers, getAllUsersWithMetadata, getAvatarPreSignedUrl, updateProfile, abortAvatarUpload, getProfileOptions, togglePinChat, toggleMuteChat };

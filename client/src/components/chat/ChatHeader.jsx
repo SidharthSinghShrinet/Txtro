@@ -1,6 +1,7 @@
-import React from 'react';
-import { ArrowLeft, MoreVertical, Phone, Search, Video } from 'lucide-react';
+import React, { useState, useRef, useEffect } from 'react';
+import { ArrowLeft, MoreVertical, Phone, Search, Video, Pin, PinOff, BellOff, Bell, User } from 'lucide-react';
 import { formatLastSeen } from '../../utils/date';
+import { isContactMutedActive, formatMuteUntilLabel } from '../../utils/chatPreferences';
 import UserAvatar from '../common/UserAvatar';
 
 const STATUS_TEXT_CLASSES = {
@@ -19,8 +20,32 @@ const ChatHeader = ({
   onToggleSearch = () => { },
   isSearchOpen = false,
   statusOptions = [],
+  onTogglePin = () => { },
+  onOpenMuteModal = () => { },
+  onUnmuteChat = () => { },
 }) => {
+  const [isMenuOpen, setIsMenuOpen] = useState(false);
+  const menuRef = useRef(null);
+
+  useEffect(() => {
+    setIsMenuOpen(false);
+  }, [selectedUser?._id]);
+
+  useEffect(() => {
+    if (!isMenuOpen) return;
+    const handleOutside = (e) => {
+      if (menuRef.current && !menuRef.current.contains(e.target)) {
+        setIsMenuOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', handleOutside);
+    return () => document.removeEventListener('pointerdown', handleOutside);
+  }, [isMenuOpen]);
+
   if (!selectedUser) return null;
+
+  const isPinned = Boolean(selectedUser?.isPinned);
+  const isMuted = isContactMutedActive(selectedUser);
 
   const statusKey = selectedUser?.customStatus || 'available';
   const matchedOption = statusOptions.find((opt) => opt.value === statusKey);
@@ -31,7 +56,7 @@ const ChatHeader = ({
   const statusTextClass = STATUS_TEXT_CLASSES[statusKey] || STATUS_TEXT_CLASSES.available;
 
   return (
-    <div className="h-16 px-3 sm:px-6 border-b border-slate-200 dark:border-slate-800/80 bg-white/80 dark:bg-slate-900/60 backdrop-blur-md flex items-center justify-between shrink-0 transition-colors duration-200 gap-2 w-full min-w-0 max-w-full overflow-hidden">
+    <div className="relative z-30 h-16 px-3 sm:px-6 border-b border-slate-200 dark:border-slate-800/80 bg-white/80 dark:bg-slate-900/60 backdrop-blur-md flex items-center justify-between shrink-0 transition-colors duration-200 gap-2 w-full min-w-0 max-w-full">
       <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
         {/* Back button for mobile */}
         <button
@@ -57,9 +82,17 @@ const ChatHeader = ({
           />
 
           <div className="min-w-0 flex-1">
-            <h2 className="text-sm font-semibold text-slate-800 dark:text-slate-100 leading-tight truncate group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition-colors">
-              {selectedUser?.fullname}
-            </h2>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <h2 className="text-sm font-semibold text-slate-800 dark:text-slate-100 leading-tight truncate group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition-colors">
+                {selectedUser?.fullname}
+              </h2>
+              {isPinned && (
+                <Pin size={12} className="text-indigo-500 dark:text-indigo-400 shrink-0 rotate-45" title="Pinned chat" />
+              )}
+              {isMuted && (
+                <BellOff size={12} className="text-slate-400 dark:text-slate-500 shrink-0" title={formatMuteUntilLabel(selectedUser?.mutedUntil)} />
+              )}
+            </div>
             {isTyping ? (
               <p className="text-xs text-emerald-500 dark:text-emerald-400 font-medium tracking-wide animate-pulse mt-0.5 truncate">
                 Typing...
@@ -108,13 +141,93 @@ const ChatHeader = ({
         >
           <Video size={17} className="sm:w-[18px] sm:h-[18px]" />
         </button>
-        <button
-          type="button"
-          className="p-1.5 sm:p-2 rounded-xl text-slate-500 hover:text-slate-800 hover:bg-slate-100 dark:text-slate-400 dark:hover:text-slate-200 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
-          title="More options"
-        >
-          <MoreVertical size={17} className="sm:w-[18px] sm:h-[18px]" />
-        </button>
+        <div ref={menuRef} className="relative">
+          <button
+            type="button"
+            onClick={() => setIsMenuOpen((prev) => !prev)}
+            className={`p-1.5 sm:p-2 rounded-xl transition-colors cursor-pointer ${isMenuOpen
+              ? 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100'
+              : 'text-slate-500 hover:text-slate-800 hover:bg-slate-100 dark:text-slate-400 dark:hover:text-slate-200 dark:hover:bg-slate-800/60'
+              }`}
+            title="More options"
+          >
+            <MoreVertical size={17} className="sm:w-[18px] sm:h-[18px]" />
+          </button>
+
+          {isMenuOpen && (
+            <div className="absolute right-0 top-full mt-2 w-56 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl py-1.5 z-50 animate-in fade-in zoom-in-95 duration-150">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsMenuOpen(false);
+                  onTogglePin(selectedUser._id);
+                }}
+                className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/70 flex items-center gap-2.5 transition-colors cursor-pointer"
+              >
+                {isPinned ? <PinOff size={15} className="text-indigo-500" /> : <Pin size={15} className="text-indigo-500" />}
+                <span>{isPinned ? 'Unpin chat' : 'Pin chat'}</span>
+              </button>
+
+              {isMuted ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsMenuOpen(false);
+                      onUnmuteChat(selectedUser._id);
+                    }}
+                    className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/70 flex items-center gap-2.5 transition-colors cursor-pointer"
+                  >
+                    <Bell size={15} className="text-emerald-500 shrink-0" />
+                    <div className="min-w-0">
+                      <p className="truncate">Unmute notifications</p>
+                      <p className="text-[10px] text-slate-400 dark:text-slate-500 truncate">
+                        {formatMuteUntilLabel(selectedUser?.mutedUntil)}
+                      </p>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsMenuOpen(false);
+                      onOpenMuteModal(selectedUser);
+                    }}
+                    className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/70 flex items-center gap-2.5 transition-colors cursor-pointer"
+                  >
+                    <BellOff size={15} className="text-amber-500" />
+                    <span>Change mute duration</span>
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsMenuOpen(false);
+                    onOpenMuteModal(selectedUser);
+                  }}
+                  className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/70 flex items-center gap-2.5 transition-colors cursor-pointer"
+                >
+                  <BellOff size={15} className="text-amber-500" />
+                  <span>Mute notifications...</span>
+                </button>
+              )}
+
+              <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+
+              <button
+                type="button"
+                onClick={() => {
+                  setIsMenuOpen(false);
+                  onOpenContactProfile();
+                }}
+                className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/70 flex items-center gap-2.5 transition-colors cursor-pointer"
+              >
+                <User size={15} className="text-slate-400" />
+                <span>View contact info</span>
+              </button>
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

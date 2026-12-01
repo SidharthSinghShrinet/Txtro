@@ -30,6 +30,9 @@ const ChatContainer = ({
   onSendAudio = () => { },
   onToggleReaction = () => { },
   onToggleStar = () => { },
+  onTogglePin = () => { },
+  onOpenMuteModal = () => { },
+  onUnmuteChat = () => { },
   onBack = () => { },
   isSending = false,
   selectedFiles = [],
@@ -339,6 +342,9 @@ const ChatContainer = ({
         onToggleSearch={() => (isSearchOpen ? closeSearch() : openSearch())}
         isSearchOpen={isSearchOpen}
         statusOptions={statusOptions}
+        onTogglePin={onTogglePin}
+        onOpenMuteModal={onOpenMuteModal}
+        onUnmuteChat={onUnmuteChat}
       />
 
       {/* Feature 16: In-Chat Search Bar */}

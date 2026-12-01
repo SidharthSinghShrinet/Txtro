@@ -1,6 +1,7 @@
-import React, { useMemo } from 'react';
-import { Search, LogOut, MessageSquare, Users, Sun, Moon, Image as ImageIcon, FileText, Mic, FolderOpen, Ban, Pencil, X, Star } from 'lucide-react';
+import React, { useMemo, useState, useRef, useEffect } from 'react';
+import { Search, LogOut, MessageSquare, Users, Sun, Moon, Image as ImageIcon, FileText, Mic, FolderOpen, Ban, Pencil, X, Star, Pin, PinOff, BellOff, Bell, MoreVertical } from 'lucide-react';
 import { useTheme } from '../../context/ThemeContext';
+import { isContactMutedActive, formatMuteUntilLabel } from '../../utils/chatPreferences';
 import UserAvatar from '../common/UserAvatar';
 import GlobalSearchResults from './GlobalSearchResults';
 import StarredMessagesVault from './StarredMessagesVault';
@@ -37,8 +38,27 @@ const Sidebar = ({
   onLoadMoreStarred = () => { },
   onSelectStarredMessage = () => { },
   onUnstarMessage = () => { },
+  onTogglePin = () => { },
+  onOpenMuteModal = () => { },
+  onUnmuteChat = () => { },
+  onQuickToggleMute = () => { },
 }) => {
   const { theme, toggleTheme } = useTheme();
+  const [openMenuUserId, setOpenMenuUserId] = useState(null);
+  const menuContainerRef = useRef(null);
+  const longPressTimerRef = useRef(null);
+  const suppressNextClickRef = useRef(false);
+
+  useEffect(() => {
+    if (!openMenuUserId) return;
+    const handleOutside = (e) => {
+      if (menuContainerRef.current && !menuContainerRef.current.contains(e.target)) {
+        setOpenMenuUserId(null);
+      }
+    };
+    document.addEventListener('pointerdown', handleOutside);
+    return () => document.removeEventListener('pointerdown', handleOutside);
+  }, [openMenuUserId]);
 
   const usersMap = useMemo(() => {
     const map = {};
@@ -209,12 +229,45 @@ const Sidebar = ({
           users.map((contact) => {
             const isSelected = selectedUser?._id === contact._id;
             const isOnline = onlineUsers.includes(contact._id);
+            const isPinned = Boolean(contact.isPinned);
+            const isMuted = isContactMutedActive(contact);
+            const isMenuOpen = openMenuUserId === contact._id;
 
             return (
               <div
                 key={contact._id}
-                onClick={() => onSelectUser(contact)}
-                className={`w-full p-3 rounded-2xl flex items-center gap-3 transition-all cursor-pointer select-none text-left
+                ref={isMenuOpen ? menuContainerRef : undefined}
+                onClick={() => {
+                  if (suppressNextClickRef.current) {
+                    suppressNextClickRef.current = false;
+                    return;
+                  }
+                  onSelectUser(contact);
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setOpenMenuUserId((prev) => (prev === contact._id ? null : contact._id));
+                }}
+                onTouchStart={() => {
+                  if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+                  longPressTimerRef.current = setTimeout(() => {
+                    suppressNextClickRef.current = true;
+                    setOpenMenuUserId(contact._id);
+                  }, 380);
+                }}
+                onTouchMove={() => {
+                  if (longPressTimerRef.current) {
+                    clearTimeout(longPressTimerRef.current);
+                    longPressTimerRef.current = null;
+                  }
+                }}
+                onTouchEnd={() => {
+                  if (longPressTimerRef.current) {
+                    clearTimeout(longPressTimerRef.current);
+                    longPressTimerRef.current = null;
+                  }
+                }}
+                className={`relative group/contact w-full p-3 rounded-2xl flex items-center gap-3 transition-all cursor-pointer select-none text-left
                   ${isSelected
                     ? 'bg-indigo-50 dark:bg-indigo-600/15 border border-indigo-200 dark:border-indigo-500/30 text-indigo-950 dark:text-white shadow-sm dark:shadow-lg dark:shadow-indigo-950/40'
                     : 'hover:bg-slate-100 dark:hover:bg-slate-800/50 border border-transparent text-slate-700 dark:text-slate-300'
@@ -248,16 +301,46 @@ const Sidebar = ({
 
                 {/* Contact Info */}
                 <div className="flex-1 min-w-0">
-                  {/* Row 1: Contact Fullname & Last Message Timestamp */}
-                  <div className="flex items-center justify-between mb-0.5">
-                    <h3 className={`text-sm truncate ${contact.unreadCount > 0 && !isSelected ? 'font-bold text-slate-950 dark:text-white' : 'font-semibold text-slate-800 dark:text-slate-200'} ${isSelected ? 'text-indigo-950 dark:text-white' : ''}`}>
-                      {contact.fullname}
-                    </h3>
-                    {contact.lastMessage?.createdAt && (
-                      <span className="text-[10px] text-slate-400 dark:text-slate-500 shrink-0 ml-1">
-                        {formatLastMessageTime(contact.lastMessage.createdAt)}
-                      </span>
-                    )}
+                  {/* Row 1: Contact Fullname, Pin/Mute Icons & Last Message Timestamp */}
+                  <div className="flex items-center justify-between mb-0.5 gap-1.5">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <h3 className={`text-sm truncate ${contact.unreadCount > 0 && !isSelected ? 'font-bold text-slate-950 dark:text-white' : 'font-semibold text-slate-800 dark:text-slate-200'} ${isSelected ? 'text-indigo-950 dark:text-white' : ''}`}>
+                        {contact.fullname}
+                      </h3>
+                      {isMuted && (
+                        <BellOff
+                          size={12}
+                          className="text-slate-400 dark:text-slate-500 shrink-0"
+                          title={formatMuteUntilLabel(contact.mutedUntil)}
+                        />
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0 ml-1">
+                      {isPinned && (
+                        <Pin
+                          size={11}
+                          className="text-indigo-500 dark:text-indigo-400 rotate-45 shrink-0"
+                          title="Pinned chat"
+                        />
+                      )}
+                      {contact.lastMessage?.createdAt && (
+                        <span className="text-[10px] text-slate-400 dark:text-slate-500">
+                          {formatLastMessageTime(contact.lastMessage.createdAt)}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setOpenMenuUserId((prev) => (prev === contact._id ? null : contact._id));
+                        }}
+                        title="Chat options"
+                        className={`p-0.5 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-700/70 transition-all cursor-pointer ${isMenuOpen ? 'opacity-100' : 'md:opacity-0 md:group-hover/contact:opacity-100'}`}
+                      >
+                        <MoreVertical size={13} />
+                      </button>
+                    </div>
                   </div>
 
                   {/* Row 2: Last Message Snippet (or @username) & Unread Badge */}
@@ -325,14 +408,96 @@ const Sidebar = ({
                       )}
                     </div>
 
-                    {/* Unread Message Count Badge */}
+                    {/* Unread Message Count Badge (muted slate if chat is muted) */}
                     {contact.unreadCount > 0 && !isSelected && (
-                      <span className="ml-1 px-1.5 py-0.5 min-w-[18px] text-[10px] font-bold text-center bg-indigo-600 text-white rounded-full shrink-0 shadow-sm shadow-indigo-600/40">
+                      <span
+                        className={`ml-1 px-1.5 py-0.5 min-w-[18px] text-[10px] font-bold text-center text-white rounded-full shrink-0 shadow-sm ${isMuted
+                          ? 'bg-slate-400 dark:bg-slate-600'
+                          : 'bg-indigo-600 shadow-indigo-600/40'
+                          }`}
+                      >
                         {contact.unreadCount}
                       </span>
                     )}
                   </div>
                 </div>
+
+                {/* Pin & Mute Context Menu */}
+                {isMenuOpen && (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="absolute right-3 top-11 z-40 w-52 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl py-1.5 animate-in fade-in zoom-in-95 duration-150"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenMenuUserId(null);
+                        onTogglePin(contact._id);
+                      }}
+                      className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/70 flex items-center gap-2.5 cursor-pointer"
+                    >
+                      {isPinned ? <PinOff size={14} className="text-indigo-500" /> : <Pin size={14} className="text-indigo-500" />}
+                      <span>{isPinned ? 'Unpin chat' : 'Pin chat'}</span>
+                    </button>
+
+                    {isMuted ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenMenuUserId(null);
+                            onUnmuteChat(contact._id);
+                          }}
+                          className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/70 flex items-center gap-2.5 cursor-pointer"
+                        >
+                          <Bell size={14} className="text-emerald-500 shrink-0" />
+                          <div className="min-w-0">
+                            <p className="truncate">Unmute</p>
+                            <p className="text-[10px] text-slate-400 dark:text-slate-500 truncate">
+                              {formatMuteUntilLabel(contact.mutedUntil)}
+                            </p>
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenMenuUserId(null);
+                            onOpenMuteModal(contact);
+                          }}
+                          className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/70 flex items-center gap-2.5 cursor-pointer"
+                        >
+                          <BellOff size={14} className="text-amber-500" />
+                          <span>Change mute time...</span>
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenMenuUserId(null);
+                            onQuickToggleMute(contact._id);
+                          }}
+                          className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/70 flex items-center gap-2.5 cursor-pointer"
+                        >
+                          <BellOff size={14} className="text-amber-500" />
+                          <span>Mute (Always)</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenMenuUserId(null);
+                            onOpenMuteModal(contact);
+                          }}
+                          className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/70 flex items-center gap-2.5 cursor-pointer"
+                        >
+                          <BellOff size={14} className="text-indigo-500" />
+                          <span>Mute for duration...</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
 
               </div>
             );

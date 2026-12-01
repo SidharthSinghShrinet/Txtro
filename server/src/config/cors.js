@@ -9,6 +9,7 @@ const getClientOrigins = () => {
     "http://192.168.7.3:5173",
     "http://192.168.7.7:5173",
     "http://192.168.7.6:5173",
+    "http://192.168.7.2:5173",
     "https://admin.socket.io",
     ...envOrigins,
   ].filter(Boolean);
@@ -44,4 +45,5 @@ export const corsOptions = {
   },
   credentials: true,
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
+  exposedHeaders: ["Date"]  // 👈 Add this so syncServerClock() can read response.headers.date
 };

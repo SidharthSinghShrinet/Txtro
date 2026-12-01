@@ -11,6 +11,7 @@ import {
   abortAvatarUpload,
   getProfileOptions,
   togglePinChat,
+  toggleMuteChat,
 } from "../controllers/user.controller.js";
 import authenticate from "../middlewares/auth.middleware.js";
 const router = Router();
@@ -26,6 +27,6 @@ router.put("/profile", authenticate, updateProfile);
 router.post("/avatar-abort", authenticate, abortAvatarUpload);
 router.get("/profile-options", authenticate, getProfileOptions);
 router.post("/pin/:targetUserId", authenticate, togglePinChat);
-// router.post("/mute/:targetUserId", authenticate, toggleMuteChat);
+router.post("/mute/:targetUserId", authenticate, toggleMuteChat);
 
 export default router;

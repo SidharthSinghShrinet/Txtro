@@ -4,13 +4,15 @@ import ChatContainer from '../components/chat/ChatContainer';
 import NoChatSelected from '../components/chat/NoChatSelected';
 import ProfileEditModal from '../components/chat/ProfileEditModal';
 import ContactProfileModal from '../components/chat/ContactProfileModal';
+import MuteDurationModal from '../components/chat/MuteDurationModal';
 import AvatarLightbox from '../components/common/AvatarLightbox';
 import { useAuth } from '../context/AuthContext';
 import { useSocket } from '../context/SocketContext';
 import { useGlobalMessageSearch } from '../hooks/useGlobalMessageSearch';
 import { useStarredMessages } from '../hooks/useStarredMessages';
 import toast from 'react-hot-toast';
-import { getAllUsersWithMetadataApi, getMessagesApi, sendMessageApi, toggleReactionApi, toggleStarMessageApi, deleteForMeApi, deleteForEveryoneApi, editMessageApi, updateProfileApi, abortAvatarUploadApi, getProfileOptionsApi } from '../api/api';
+import { getAllUsersWithMetadataApi, getMessagesApi, sendMessageApi, toggleReactionApi, toggleStarMessageApi, togglePinChatApi, toggleMuteChatApi, deleteForMeApi, deleteForEveryoneApi, editMessageApi, updateProfileApi, abortAvatarUploadApi, getProfileOptionsApi } from '../api/api';
+import { sortContactsByPinAndActivity, syncServerClock, getTrueNowMs } from '../utils/chatPreferences';
 import { useEffect } from 'react';
 import { uploadFilesDirectlyToCloud, uploadAvatarDirectlyToCloud } from '../utils/fileUpload';
 import {
@@ -24,6 +26,7 @@ function HomePage() {
     const { socket, onlineUsers } = useSocket();
     const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
     const [isContactModalOpen, setIsContactModalOpen] = useState(false);
+    const [muteModalContact, setMuteModalContact] = useState(null);
     const [lightboxAvatarUser, setLightboxAvatarUser] = useState(null);
     const [isUpdatingProfile, setIsUpdatingProfile] = useState(false);
     const [profileOptions, setProfileOptions] = useState({ statusOptions: [], maxBioLength: 120 });
@@ -103,6 +106,7 @@ function HomePage() {
                 const response = await getAllUsersWithMetadataApi();
                 console.log(response)
                 if (response?.status === 200) {
+                    syncServerClock(response?.headers?.date);
                     setUsers(response?.data?.data);
                 }
             } catch (error) {
@@ -544,16 +548,12 @@ function HomePage() {
         // Capture previous lastMessage before optimistic update for clean rollback on error
         const previousLastMessage = users.find((u) => u._id === selectedUser._id)?.lastMessage;
 
-        // Optimistically update last message in sidebar
-        setUsers((prev) => {
-            return prev
-                .map((u) => (u._id === selectedUser._id ? { ...u, lastMessage: optimisticMessage } : u))
-                .sort((a, b) => {
-                    const timeA = a.lastMessage?.createdAt ? new Date(a.lastMessage.createdAt).getTime() : 0;
-                    const timeB = b.lastMessage?.createdAt ? new Date(b.lastMessage.createdAt).getTime() : 0;
-                    return timeB - timeA;
-                });
-        });
+        // Optimistically update last message in sidebar (keeping pinned chats locked at top)
+        setUsers((prev) =>
+            sortContactsByPinAndActivity(
+                prev.map((u) => (u._id === selectedUser._id ? { ...u, lastMessage: optimisticMessage } : u))
+            )
+        );
 
         try {
             let uploadedAttachments = [];
@@ -689,15 +689,11 @@ function HomePage() {
 
         const previousLastMessage = users.find((u) => u._id === selectedUser._id)?.lastMessage;
 
-        setUsers((prev) => {
-            return prev
-                .map((u) => (u._id === selectedUser._id ? { ...u, lastMessage: optimisticMessage } : u))
-                .sort((a, b) => {
-                    const timeA = a.lastMessage?.createdAt ? new Date(a.lastMessage.createdAt).getTime() : 0;
-                    const timeB = b.lastMessage?.createdAt ? new Date(b.lastMessage.createdAt).getTime() : 0;
-                    return timeB - timeA;
-                });
-        });
+        setUsers((prev) =>
+            sortContactsByPinAndActivity(
+                prev.map((u) => (u._id === selectedUser._id ? { ...u, lastMessage: optimisticMessage } : u))
+            )
+        );
 
         try {
             setIsUploading(true);
@@ -964,10 +960,10 @@ function HomePage() {
                 });
             }
 
-            // Update lastMessage and unreadCount in sidebar
-            setUsers((prevUsers) => {
-                return prevUsers
-                    .map((u) => {
+            // Update lastMessage and unreadCount in sidebar (keeping pinned chats locked at top)
+            setUsers((prevUsers) =>
+                sortContactsByPinAndActivity(
+                    prevUsers.map((u) => {
                         if (u._id === incomingMessage.senderId) {
                             return {
                                 ...u,
@@ -977,12 +973,8 @@ function HomePage() {
                         }
                         return u;
                     })
-                    .sort((a, b) => {
-                        const timeA = a.lastMessage?.createdAt ? new Date(a.lastMessage.createdAt).getTime() : 0;
-                        const timeB = b.lastMessage?.createdAt ? new Date(b.lastMessage.createdAt).getTime() : 0;
-                        return timeB - timeA;
-                    });
-            });
+                )
+            );
         };
 
         const handleUserTyping = ({ senderId }) => {
@@ -1152,6 +1144,32 @@ function HomePage() {
             });
         };
 
+        // Feature 18: Private multi-device pin & mute sync (Phone <-> Laptop)
+        const handleChatPreferencesUpdated = ({ targetUserId, isPinned, pinnedAt, isMuted, mutedUntil }) => {
+            if (!targetUserId) return;
+
+            setUsers((prevUsers) => {
+                const updated = prevUsers.map((u) => {
+                    if (u._id !== targetUserId) return u;
+                    return {
+                        ...u,
+                        ...(isPinned !== undefined ? { isPinned, pinnedAt: pinnedAt ?? null } : {}),
+                        ...(isMuted !== undefined ? { isMuted, mutedUntil: mutedUntil ?? null } : {}),
+                    };
+                });
+                return isPinned !== undefined ? sortContactsByPinAndActivity(updated) : updated;
+            });
+
+            setSelectedUser((prevSelected) => {
+                if (!prevSelected || prevSelected._id !== targetUserId) return prevSelected;
+                return {
+                    ...prevSelected,
+                    ...(isPinned !== undefined ? { isPinned, pinnedAt: pinnedAt ?? null } : {}),
+                    ...(isMuted !== undefined ? { isMuted, mutedUntil: mutedUntil ?? null } : {}),
+                };
+            });
+        };
+
         socket.on("newMessage", handleNewMessage);
         socket.on("userTyping", handleUserTyping);
         socket.on("userStoppedTyping", handleUserStoppedTyping);
@@ -1163,6 +1181,7 @@ function HomePage() {
         socket.on("messageEdited", handleMessageEdited);
         socket.on("user:profile_updated", handleUserProfileUpdated);
         socket.on("messageStarredUpdated", handleMessageStarredUpdated);
+        socket.on("chatPreferencesUpdated", handleChatPreferencesUpdated);
 
         return () => {
             socket.off("newMessage", handleNewMessage);
@@ -1176,6 +1195,7 @@ function HomePage() {
             socket.off("messageEdited", handleMessageEdited);
             socket.off("user:profile_updated", handleUserProfileUpdated);
             socket.off("messageStarredUpdated", handleMessageStarredUpdated);
+            socket.off("chatPreferencesUpdated", handleChatPreferencesUpdated);
         };
     }, [socket, selectedUser, user?._id, syncStarredUpdate]);
 
@@ -1260,6 +1280,199 @@ function HomePage() {
         setPendingJumpMessageId(msg._id);
     };
 
+    // Feature 18: Pin / Unpin Chat (Max 3, Optimistic UI + Rollback)
+    const handleTogglePin = async (targetUserId) => {
+        if (!targetUserId) return;
+        const targetContact = users.find((u) => u._id === targetUserId);
+        const currentlyPinned = Boolean(targetContact?.isPinned);
+        const pinnedCount = users.filter((u) => u.isPinned).length;
+
+        if (!currentlyPinned && pinnedCount >= 3) {
+            toast.error("You can pin up to 3 chats. Unpin one first.");
+            return;
+        }
+
+        const previousUsers = [...users];
+        const previousSelected = selectedUser;
+        const nextPinned = !currentlyPinned;
+        const optimisticPinnedAt = nextPinned ? new Date().toISOString() : null;
+
+        setUsers((prev) =>
+            sortContactsByPinAndActivity(
+                prev.map((u) =>
+                    u._id === targetUserId
+                        ? { ...u, isPinned: nextPinned, pinnedAt: optimisticPinnedAt }
+                        : u
+                )
+            )
+        );
+        if (selectedUser?._id === targetUserId) {
+            setSelectedUser((prev) =>
+                prev ? { ...prev, isPinned: nextPinned, pinnedAt: optimisticPinnedAt } : prev
+            );
+        }
+
+        try {
+            const res = await togglePinChatApi(targetUserId);
+            const serverData = res?.data?.data;
+            if (serverData) {
+                setUsers((prev) =>
+                    sortContactsByPinAndActivity(
+                        prev.map((u) =>
+                            u._id === targetUserId
+                                ? { ...u, isPinned: serverData.isPinned, pinnedAt: serverData.pinnedAt }
+                                : u
+                        )
+                    )
+                );
+                if (selectedUser?._id === targetUserId) {
+                    setSelectedUser((prev) =>
+                        prev ? { ...prev, isPinned: serverData.isPinned, pinnedAt: serverData.pinnedAt } : prev
+                    );
+                }
+                toast.success(serverData.isPinned ? "Chat pinned" : "Chat unpinned");
+            }
+        } catch (err) {
+            setUsers(previousUsers);
+            setSelectedUser(previousSelected);
+            toast.error(err?.response?.data?.message || "Could not update pin");
+        }
+    };
+
+    // Feature 18: Mute / Unmute Chat (Toggle + Timed Duration + Optimistic UI)
+    const handleMuteChat = async (targetUserId, payload = {}) => {
+        if (!targetUserId) return;
+        const previousUsers = [...users];
+        const previousSelected = selectedUser;
+
+        const isExplicitUnmute = payload?.action === "unmute" || payload?.duration === "off";
+        const optimisticMuted = !isExplicitUnmute && (Boolean(payload?.duration) || !users.find((u) => u._id === targetUserId)?.isMuted);
+        let optimisticUntil = null;
+        if (optimisticMuted) {
+            if (payload?.duration === "8h") {
+                optimisticUntil = new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString();
+            } else if (payload?.duration === "1w") {
+                optimisticUntil = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+            } else if (payload?.duration === "custom" && payload?.mutedUntil) {
+                optimisticUntil = payload.mutedUntil;
+            }
+        }
+
+        setUsers((prev) =>
+            prev.map((u) =>
+                u._id === targetUserId
+                    ? { ...u, isMuted: optimisticMuted, mutedUntil: optimisticUntil }
+                    : u
+            )
+        );
+        if (selectedUser?._id === targetUserId) {
+            setSelectedUser((prev) =>
+                prev ? { ...prev, isMuted: optimisticMuted, mutedUntil: optimisticUntil } : prev
+            );
+        }
+
+        try {
+            const res = await toggleMuteChatApi(targetUserId, payload);
+            syncServerClock(res?.headers?.date);
+            const serverData = res?.data?.data;
+            if (serverData) {
+                setUsers((prev) =>
+                    prev.map((u) =>
+                        u._id === targetUserId
+                            ? { ...u, isMuted: serverData.isMuted, mutedUntil: serverData.mutedUntil }
+                            : u
+                    )
+                );
+                if (selectedUser?._id === targetUserId) {
+                    setSelectedUser((prev) =>
+                        prev ? { ...prev, isMuted: serverData.isMuted, mutedUntil: serverData.mutedUntil } : prev
+                    );
+                }
+                toast.success(serverData.isMuted ? "Chat muted" : "Chat unmuted");
+            }
+        } catch (err) {
+            setUsers(previousUsers);
+            setSelectedUser(previousSelected);
+            toast.error(err?.response?.data?.message || "Could not update mute");
+        }
+    };
+
+    const handleUnmuteChat = (targetUserId) => handleMuteChat(targetUserId, { action: "unmute" });
+    const handleQuickToggleMute = (targetUserId) => handleMuteChat(targetUserId, {});
+
+    // Feature 18: Enterprise 3-layer client expiry (1 batch timer + server clock offset + wakeup events)
+    useEffect(() => {
+        const clearExpiredMutes = () => {
+            const currentMs = getTrueNowMs();
+            setUsers((prevUsers) => {
+                let changed = false;
+                const next = prevUsers.map((u) => {
+                    if (!u?.isMuted || !u?.mutedUntil) return u;
+                    const expiryMs = new Date(u.mutedUntil).getTime();
+                    if (!Number.isNaN(expiryMs) && expiryMs <= currentMs) {
+                        changed = true;
+                        return { ...u, isMuted: false, mutedUntil: null };
+                    }
+                    return u;
+                });
+                return changed ? next : prevUsers;
+            });
+            setSelectedUser((prevSelected) => {
+                if (!prevSelected?.isMuted || !prevSelected?.mutedUntil) return prevSelected;
+                const expiryMs = new Date(prevSelected.mutedUntil).getTime();
+                return !Number.isNaN(expiryMs) && expiryMs <= currentMs
+                    ? { ...prevSelected, isMuted: false, mutedUntil: null }
+                    : prevSelected;
+            });
+        };
+
+        const handleVisibilityChange = () => {
+            if (document.visibilityState === 'visible') {
+                clearExpiredMutes();
+            }
+        };
+
+        window.addEventListener('focus', clearExpiredMutes);
+        document.addEventListener('visibilitychange', handleVisibilityChange);
+        socket?.on('connect', clearExpiredMutes);
+
+        const nowMs = getTrueNowMs();
+        let nearestDelayMs = Infinity;
+        let hasAlreadyExpired = false;
+
+        for (const u of users) {
+            if (!u?.isMuted || !u?.mutedUntil) continue;
+            const expiryMs = new Date(u.mutedUntil).getTime();
+            if (Number.isNaN(expiryMs)) continue;
+
+            const remaining = expiryMs - nowMs;
+            if (remaining <= 0) {
+                hasAlreadyExpired = true;
+            } else if (remaining < nearestDelayMs) {
+                nearestDelayMs = remaining;
+            }
+        }
+
+        let timerId = null;
+        if (hasAlreadyExpired) {
+            clearExpiredMutes();
+        } else if (nearestDelayMs !== Infinity) {
+            // Browser setTimeout max delay is 2^31 - 1 ms (~24.8 days)
+            const MAX_TIMEOUT_MS = 2147483647;
+            timerId = setTimeout(
+                clearExpiredMutes,
+                Math.min(nearestDelayMs + 50, MAX_TIMEOUT_MS)
+            );
+        }
+
+        return () => {
+            if (timerId) clearTimeout(timerId);
+            window.removeEventListener('focus', clearExpiredMutes);
+            document.removeEventListener('visibilitychange', handleVisibilityChange);
+            socket?.off('connect', clearExpiredMutes);
+        };
+    }, [users, socket]);
+
     const filteredUsers = users.filter((u) => u?.fullname?.toLowerCase().includes(searchQuery.toLowerCase()) || u?.username?.toLowerCase().includes(searchQuery.toLowerCase()))
 
     return (
@@ -1310,6 +1523,10 @@ function HomePage() {
                         onLoadMoreStarred={loadMoreStarred}
                         onSelectStarredMessage={handleSelectStarredMessage}
                         onUnstarMessage={handleToggleStar}
+                        onTogglePin={handleTogglePin}
+                        onOpenMuteModal={setMuteModalContact}
+                        onUnmuteChat={handleUnmuteChat}
+                        onQuickToggleMute={handleQuickToggleMute}
                     />
                 </div>
 
@@ -1330,6 +1547,9 @@ function HomePage() {
                             onSendAudio={handleSendAudio}
                             onToggleReaction={handleToggleReaction}
                             onToggleStar={handleToggleStar}
+                            onTogglePin={handleTogglePin}
+                            onOpenMuteModal={setMuteModalContact}
+                            onUnmuteChat={handleUnmuteChat}
                             onDeleteMessage={handleDeleteMessage}
                             onBack={handleBackToSidebar}
                             selectedFiles={selectedFiles}
@@ -1417,6 +1637,13 @@ function HomePage() {
             <AvatarLightbox
                 user={lightboxAvatarUser}
                 onClose={() => setLightboxAvatarUser(null)}
+            />
+
+            <MuteDurationModal
+                isOpen={Boolean(muteModalContact)}
+                contact={muteModalContact}
+                onClose={() => setMuteModalContact(null)}
+                onConfirmMute={handleMuteChat}
             />
         </div>
     );

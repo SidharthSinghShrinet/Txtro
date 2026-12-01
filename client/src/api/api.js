@@ -99,4 +99,12 @@ export const getStarredMessagesApi = (category = "all", options = {}, signal) =>
     return apiInstance.get(`/messages/starred?${params.toString()}`, { signal });
 }
 
+export const togglePinChatApi = (targetUserId) => {
+    return apiInstance.post(`/users/pin/${targetUserId}`);
+}
+
+export const toggleMuteChatApi = (targetUserId, payload = {}) => {
+    return apiInstance.post(`/users/mute/${targetUserId}`, payload);
+}
+
 
