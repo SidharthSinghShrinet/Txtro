@@ -1,5 +1,5 @@
 import Router from "express";
-import { abortUpload, getMessage, getUploadUrl, sendMessage, toggleReaction, deleteForMe, deleteForEveryone, editMessage, getLinkPreview, getSearchMessages, toggleStarMessage, getStarredMessages } from "../controllers/message.controller.js";
+import { abortUpload, getMessage, getUploadUrl, sendMessage, toggleReaction, deleteForMe, deleteForEveryone, editMessage, getLinkPreview, getSearchMessages, toggleStarMessage, getStarredMessages, forwardMessage } from "../controllers/message.controller.js";
 import authenticate from "../middlewares/auth.middleware.js";
 const router = Router();
 
@@ -60,6 +60,11 @@ router.post("/star/:messageId", authenticate, toggleStarMessage);
 //& @route   GET /api/v1/messages/starred?category=all&before=ISO&beforeId=ObjectId&limit=20
 //& @access  Private
 router.get("/starred", authenticate, getStarredMessages);
+
+//& @desc    Forward a message to 1–5 contacts (zero media re-upload)
+//& @route   POST /api/v1/messages/forward
+//& @access  Private
+router.post("/forward", authenticate, forwardMessage);
 
 //& @desc    Getting messages between two users
 //& @route   GET /api/v1/messages/:id

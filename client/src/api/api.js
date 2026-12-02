@@ -107,4 +107,8 @@ export const toggleMuteChatApi = (targetUserId, payload = {}) => {
     return apiInstance.post(`/users/mute/${targetUserId}`, payload);
 }
 
+export const forwardMessageApi = (sourceMessageId, targetUsersIds = []) => {
+    return apiInstance.post("/messages/forward", { sourceMessageId, targetUsersIds });
+}
+
 

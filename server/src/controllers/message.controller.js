@@ -8,6 +8,7 @@ import { deleteObjectsFromOCI, generatePreSignedUploadUrl } from "../utils/ociSt
 import uploadIntentModel from "../models/uploadIntent.model.js";
 import { extractLinkPreview } from "../utils/linkPreview.js";
 import mongoose, { mongo } from "mongoose";
+import userModel from "../models/user.model.js";
 
 
 const getUploadUrl = expressAsyncHandler(async (req, res) => {
@@ -734,4 +735,115 @@ const getStarredMessages = expressAsyncHandler(async (req, res) => {
     }).send(res);
 });
 
-export { sendMessage, getMessage, getUploadUrl, abortUpload, toggleReaction, deleteForMe, deleteForEveryone, editMessage, getLinkPreview, getSearchMessages, toggleStarMessage, getStarredMessages };
+//& @desc    Forward a message to 1–5 contacts (zero media re-upload)
+//& @route   POST /api/v1/messages/forward
+//& @access  Private
+const forwardMessage = expressAsyncHandler(async (req, res) => {
+    const senderId = req.user._id;
+    const { sourceMessageId, targetUsersIds } = req.body || {};
+    if (!mongoose.Types.ObjectId.isValid(sourceMessageId)) {
+        throw new ErrorHandler(400, "Invalid Source Message ID");
+    }
+    if (!Array.isArray(targetUsersIds) || targetUsersIds.length === 0) {
+        throw new ErrorHandler(400, "Please select at least one contact to forward to");
+    }
+    // Deduplicate, validate ObjectIds, and prevent self-forwarding
+    const uniqueTargetIds = [
+        ...new Set(
+            targetUsersIds
+                .map((id) => id?.toString())
+                .filter((id) => mongoose.Types.ObjectId.isValid(id) && id !== senderId.toString())
+        )
+    ];
+
+    if (uniqueTargetIds.length === 0) {
+        throw new ErrorHandler(400, "No Valid target contacts selected");
+    }
+
+    if (uniqueTargetIds.length > 5) {
+        throw new ErrorHandler(400, "You can forward to up to 5 contacts at once");
+    }
+
+    // Security check: ensure user is a participant and message is not deleted
+    const sourceMsg = await messageModel
+        .findOne({
+            _id: sourceMessageId,
+            $or: [{ senderId }, { receiverId: senderId }],
+            isDeletedForEveryone: { $ne: true },
+            deletedFor: { $ne: senderId }
+        })
+        .lean();
+
+    if (!sourceMsg) {
+        throw new ErrorHandler(404, "Source Message not found");
+    }
+
+    // Verify target users exist
+    const existingTargets = await userModel
+        .find({ _id: { $in: uniqueTargetIds } })
+        .select("_id")
+        .lean();
+
+    if (existingTargets.length === 0) {
+        throw new ErrorHandler(404, "Target Contacts not found");
+    }
+
+    const clonedAttachments = Array.isArray(sourceMsg.attachments) ? sourceMsg.attachments.map(({ fileUrl, fileName, fileSize, mimeType, duration, waveform }) => ({
+        fileUrl,
+        fileName,
+        fileSize,
+        mimeType,
+        duration,
+        waveform
+    })) : [];
+
+    const forwardedMessages = await Promise.all(
+        existingTargets.map(async ({ _id: receiverId }) => {
+            const sortedParticipants = [senderId.toString(), receiverId.toString()].sort();
+
+            const conversation = await conversationModel.findOneAndUpdate(
+                { participants: sortedParticipants },
+                { $setOnInsert: { participants: sortedParticipants } },
+                { upsert: true, new: true }
+            );
+
+            const receiverSocketIds = getReceiverSocketIds(receiverId);
+            const initialStatus = receiverSocketIds.length > 0 ? "delivered" : "sent";
+
+            const createdMsg = await messageModel.create({
+                senderId,
+                receiverId,
+                conversationId: conversation._id,
+                message: sourceMsg.message || "",
+                status: initialStatus,
+                messageType: sourceMsg.messageType || "text",
+                attachments: clonedAttachments,
+                linkPreview: sourceMsg.linkPreview || null,
+                replySnapshot: null,
+                isForwarded: true
+            });
+
+            await conversationModel.findByIdAndUpdate(conversation._id, {
+                lastMessage: createdMsg._id
+            });
+
+            receiverSocketIds.forEach((sId) => {
+                io.to(sId).emit("newMessage", createdMsg);
+            })
+
+            // Emit to sender's own devices (Phone <-> Laptop sync)
+            const senderSocketIds = getReceiverSocketIds(senderId);
+            senderSocketIds.forEach((sId) => {
+                io.to(sId).emit("newMessage", createdMsg);
+            })
+
+            return createdMsg;
+        })
+    )
+    new ApiResponse(201, true, `Message forwarded to ${forwardedMessages.length} ${forwardedMessages.length === 1 ? "chat" : "chats"}`, {
+        forwardedMessages,
+        count: forwardedMessages.length,
+    }).send(res);
+});
+
+export { sendMessage, getMessage, getUploadUrl, abortUpload, toggleReaction, deleteForMe, deleteForEveryone, editMessage, getLinkPreview, getSearchMessages, toggleStarMessage, getStarredMessages, forwardMessage };

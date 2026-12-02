@@ -30,6 +30,7 @@ const ChatContainer = ({
   onSendAudio = () => { },
   onToggleReaction = () => { },
   onToggleStar = () => { },
+  onForwardClick = () => { },
   onTogglePin = () => { },
   onOpenMuteModal = () => { },
   onUnmuteChat = () => { },
@@ -405,6 +406,7 @@ const ChatContainer = ({
                     replySnapshot={msg.replySnapshot}
                     isDeletedForEveryone={msg.isDeletedForEveryone || false}
                     isEdited={msg.isEdited || false}
+                    isForwarded={msg.isForwarded || false}
                     isStarred={isStarred}
                     linkPreview={msg.linkPreview || null}
                     isHighlighted={highlightedMessageId === msg._id}
@@ -413,6 +415,7 @@ const ChatContainer = ({
                     currentUserId={currentUser?._id}
                     onToggleReaction={onToggleReaction}
                     onToggleStar={() => onToggleStar(msg._id)}
+                    onForwardClick={() => onForwardClick(msg)}
                     onSelectReply={() => onSelectReply(msg)}
                     onDeleteClick={() => setConfirmDeleteMessage(msg)}
                     onEditClick={() => onStartEdit(msg)}

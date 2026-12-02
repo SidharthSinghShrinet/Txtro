@@ -5,13 +5,14 @@ import NoChatSelected from '../components/chat/NoChatSelected';
 import ProfileEditModal from '../components/chat/ProfileEditModal';
 import ContactProfileModal from '../components/chat/ContactProfileModal';
 import MuteDurationModal from '../components/chat/MuteDurationModal';
+import ForwardMessageModal from '../components/chat/ForwardMessageModal';
 import AvatarLightbox from '../components/common/AvatarLightbox';
 import { useAuth } from '../context/AuthContext';
 import { useSocket } from '../context/SocketContext';
 import { useGlobalMessageSearch } from '../hooks/useGlobalMessageSearch';
 import { useStarredMessages } from '../hooks/useStarredMessages';
 import toast from 'react-hot-toast';
-import { getAllUsersWithMetadataApi, getMessagesApi, sendMessageApi, toggleReactionApi, toggleStarMessageApi, togglePinChatApi, toggleMuteChatApi, deleteForMeApi, deleteForEveryoneApi, editMessageApi, updateProfileApi, abortAvatarUploadApi, getProfileOptionsApi } from '../api/api';
+import { getAllUsersWithMetadataApi, getMessagesApi, sendMessageApi, toggleReactionApi, toggleStarMessageApi, togglePinChatApi, toggleMuteChatApi, forwardMessageApi, deleteForMeApi, deleteForEveryoneApi, editMessageApi, updateProfileApi, abortAvatarUploadApi, getProfileOptionsApi } from '../api/api';
 import { sortContactsByPinAndActivity, syncServerClock, getTrueNowMs } from '../utils/chatPreferences';
 import { useEffect } from 'react';
 import { uploadFilesDirectlyToCloud, uploadAvatarDirectlyToCloud } from '../utils/fileUpload';
@@ -27,6 +28,8 @@ function HomePage() {
     const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
     const [isContactModalOpen, setIsContactModalOpen] = useState(false);
     const [muteModalContact, setMuteModalContact] = useState(null);
+    const [forwardingMessage, setForwardingMessage] = useState(null);
+    const [isForwarding, setIsForwarding] = useState(false);
     const [lightboxAvatarUser, setLightboxAvatarUser] = useState(null);
     const [isUpdatingProfile, setIsUpdatingProfile] = useState(false);
     const [profileOptions, setProfileOptions] = useState({ statusOptions: [], maxBioLength: 120 });
@@ -948,27 +951,37 @@ function HomePage() {
 
         const handleNewMessage = (incomingMessage) => {
             syncNewMessageInSearch(incomingMessage);
-            const isChatOpen = selectedUser && selectedUser._id === incomingMessage.senderId;
+            const isFromMe = incomingMessage.senderId?.toString() === user?._id?.toString();
+            const contactId = isFromMe ? incomingMessage.receiverId : incomingMessage.senderId;
+            const isChatOpen = selectedUser && selectedUser._id === contactId;
 
             if (isChatOpen) {
-                setMessages((prev) => [...prev, incomingMessage]);
+                setMessages((prev) =>
+                    prev.some((m) => m._id === incomingMessage._id) ? prev : [...prev, incomingMessage]
+                );
 
-                // Tell server to mark this message as read immediately after receiving it
-                socket.emit("markAsRead", {
-                    conversationId: incomingMessage.conversationId,
-                    senderId: incomingMessage.senderId,
-                });
+                // Tell server to mark incoming message from contact as read immediately
+                if (!isFromMe) {
+                    socket.emit("markAsRead", {
+                        conversationId: incomingMessage.conversationId,
+                        senderId: incomingMessage.senderId,
+                    });
+                }
             }
 
             // Update lastMessage and unreadCount in sidebar (keeping pinned chats locked at top)
             setUsers((prevUsers) =>
                 sortContactsByPinAndActivity(
                     prevUsers.map((u) => {
-                        if (u._id === incomingMessage.senderId) {
+                        if (u._id === contactId) {
                             return {
                                 ...u,
                                 lastMessage: incomingMessage,
-                                unreadCount: isChatOpen ? 0 : (u.unreadCount || 0) + 1,
+                                unreadCount: isFromMe
+                                    ? (u.unreadCount || 0)
+                                    : isChatOpen
+                                        ? 0
+                                        : (u.unreadCount || 0) + 1,
                             };
                         }
                         return u;
@@ -1400,6 +1413,55 @@ function HomePage() {
     const handleUnmuteChat = (targetUserId) => handleMuteChat(targetUserId, { action: "unmute" });
     const handleQuickToggleMute = (targetUserId) => handleMuteChat(targetUserId, {});
 
+    // Feature 19: Forward message to 1–5 contacts (zero media re-upload)
+    const handleConfirmForward = async (targetUsersIds) => {
+        if (!forwardingMessage?._id || !Array.isArray(targetUsersIds) || targetUsersIds.length === 0 || isForwarding) {
+            return;
+        }
+        setIsForwarding(true);
+        try {
+            const res = await forwardMessageApi(forwardingMessage._id, targetUsersIds);
+            const forwardedList = res?.data?.data?.forwardedMessages || [];
+
+            if (forwardedList.length > 0) {
+                const lastMessageByReceiver = new Map();
+                for (const msg of forwardedList) {
+                    const rId = msg?.receiverId?.toString();
+                    if (rId) lastMessageByReceiver.set(rId, msg);
+                    syncNewMessageInSearch(msg);
+                }
+
+                // Append to active chat if user forwarded into the currently open conversation
+                if (selectedUser?._id && lastMessageByReceiver.has(selectedUser._id.toString())) {
+                    const msgForOpenChat = lastMessageByReceiver.get(selectedUser._id.toString());
+                    setMessages((prev) =>
+                        prev.some((m) => m._id === msgForOpenChat._id) ? prev : [...prev, msgForOpenChat]
+                    );
+                }
+
+                // Update sidebar lastMessage & keep pinned chats locked at top
+                setUsers((prevUsers) =>
+                    sortContactsByPinAndActivity(
+                        prevUsers.map((u) => {
+                            const updatedMsg = lastMessageByReceiver.get(u._id?.toString());
+                            return updatedMsg ? { ...u, lastMessage: updatedMsg } : u;
+                        })
+                    )
+                );
+            }
+
+            toast.success(
+                res?.data?.message ||
+                `Forwarded to ${targetUsersIds.length} ${targetUsersIds.length === 1 ? "chat" : "chats"}`
+            );
+            setForwardingMessage(null);
+        } catch (err) {
+            toast.error(err?.response?.data?.message || "Failed to forward message");
+        } finally {
+            setIsForwarding(false);
+        }
+    };
+
     // Feature 18: Enterprise 3-layer client expiry (1 batch timer + server clock offset + wakeup events)
     useEffect(() => {
         const clearExpiredMutes = () => {
@@ -1547,6 +1609,7 @@ function HomePage() {
                             onSendAudio={handleSendAudio}
                             onToggleReaction={handleToggleReaction}
                             onToggleStar={handleToggleStar}
+                            onForwardClick={setForwardingMessage}
                             onTogglePin={handleTogglePin}
                             onOpenMuteModal={setMuteModalContact}
                             onUnmuteChat={handleUnmuteChat}
@@ -1644,6 +1707,15 @@ function HomePage() {
                 contact={muteModalContact}
                 onClose={() => setMuteModalContact(null)}
                 onConfirmMute={handleMuteChat}
+            />
+
+            <ForwardMessageModal
+                isOpen={Boolean(forwardingMessage)}
+                message={forwardingMessage}
+                users={users}
+                isForwarding={isForwarding}
+                onClose={() => setForwardingMessage(null)}
+                onConfirmForward={handleConfirmForward}
             />
         </div>
     );

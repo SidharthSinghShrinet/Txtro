@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect, useMemo, lazy, Suspense } from 'react';
-import { Check, CheckCheck, FileText, Download, Clock, AlertCircle, X, Smile, Plus, Loader2, Reply, Image as ImageIcon, Mic, Trash2, Ban, Pencil, ExternalLink, Star } from 'lucide-react';
+import { Check, CheckCheck, FileText, Download, Clock, AlertCircle, X, Smile, Plus, Loader2, Reply, Image as ImageIcon, Mic, Trash2, Ban, Pencil, ExternalLink, Star, Forward } from 'lucide-react';
 import VoiceNotePlayer from './VoiceNotePlayer';
 import HighlightText from '../common/HighlightText';
 
@@ -21,6 +21,7 @@ const MessageBubble = ({
   replySnapshot = null,
   isDeletedForEveryone = false,
   isEdited = false,
+  isForwarded = false,
   isStarred = false,
   linkPreview = null,
   isHighlighted = false,
@@ -29,6 +30,7 @@ const MessageBubble = ({
   currentUserId = null,
   onToggleReaction = () => { },
   onToggleStar = () => { },
+  onForwardClick = () => { },
   onSelectReply = () => { },
   onDeleteClick = () => { },
   onEditClick = () => { },
@@ -274,6 +276,16 @@ const MessageBubble = ({
             >
               <Reply size={15} />
             </button>
+            {status !== 'failed' && (
+              <button
+                type="button"
+                onClick={onForwardClick}
+                className="p-1.5 rounded-full text-slate-400 hover:text-indigo-500 dark:hover:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 transition-all cursor-pointer shadow-xs active:scale-90"
+                title="Forward message"
+              >
+                <Forward size={15} />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setShowReactionDock((prev) => !prev)}
@@ -377,6 +389,22 @@ const MessageBubble = ({
             >
               <Reply size={14} />
             </button>
+
+            {/* Mobile quick forward button */}
+            {status !== 'sending' && status !== 'failed' && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setShowReactionDock(false);
+                  onForwardClick();
+                }}
+                className="md:hidden w-7 h-7 flex items-center justify-center rounded-full text-slate-500 hover:text-indigo-500 dark:text-slate-400 dark:hover:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 transition-all cursor-pointer hover:scale-115 active:scale-95 shrink-0"
+                title="Forward message"
+              >
+                <Forward size={14} />
+              </button>
+            )}
 
             {/* Mobile quick star button */}
             {status !== 'sending' && status !== 'failed' && (
@@ -489,8 +517,19 @@ const MessageBubble = ({
                     ? 'px-1.5 py-2.5'
                     : 'px-4 py-2.5'}`}
         >
+          {/* Forwarded Badge (Feature 19) */}
+          {isForwarded && (
+            <div
+              className={`flex items-center gap-1 text-[10px] italic font-medium mb-1 select-none ${imageAttachments.length > 0 ? 'px-1.5 pt-0.5' : ''
+                } ${isOutgoing ? 'text-indigo-200/90' : 'text-slate-400 dark:text-slate-400'}`}
+            >
+              <Forward size={11} className="shrink-0" />
+              <span>Forwarded</span>
+            </div>
+          )}
+
           {/* Quoted Message Snapshot Card (Phase 11) */}
-          {replySnapshot && (
+          {replySnapshot && (replySnapshot.senderId || replySnapshot.message || replySnapshot.fileUrl || replySnapshot.fileName) && (
             <div
               onClick={() => replyTo && onJumpToMessage(replyTo)}
               className={`mb-1.5 px-3 py-1.5 rounded-lg text-xs cursor-pointer select-none transition-all flex items-center justify-between gap-2.5 border-l-[3.5px] ${isOutgoing

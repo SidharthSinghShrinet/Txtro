@@ -10,6 +10,7 @@ const getClientOrigins = () => {
     "http://192.168.7.7:5173",
     "http://192.168.7.6:5173",
     "http://192.168.7.2:5173",
+    "http://192.168.7.11:5173",
     "https://admin.socket.io",
     ...envOrigins,
   ].filter(Boolean);
