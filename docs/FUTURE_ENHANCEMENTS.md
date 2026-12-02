@@ -22,3 +22,19 @@ This document tracks planned architectural optimizations and follow-up enhanceme
   - **Foreground:** Skip playing incoming audio chimes when `isContactMutedActive(sender)` is `true`.
   - **Background / Browser Closed:** In `sendMessage`, read `receiver.mutedChats` alongside `receiver.pushSubscriptions` in the same `User` query, and suppress Web Push delivery when `mutedUntil === null || mutedUntil > now`.
 - **Implementation Note:** Encapsulate the backend mute check in a small reusable helper so any future migration to `UserChatPreference` only touches one place.
+
+---
+
+## Feature 19 (Message Forwarding) — Future Enhancements
+
+### 1. Multi-Message Selection & Batch Forwarding
+- **Target:** Future UX polish (post-Rollout 3)
+- **Goal:** Allow users to enter selection mode in chat, check multiple messages (text, photos, docs), and forward them together to 1–5 contacts in one action.
+
+### 2. Cloud Media Reference Counting (`refCount`)
+- **Target:** Future storage optimization (only needed if `deleteForEveryone` begins physically purging OCI objects)
+- **Goal:** Track a reference count per OCI `fileKey` across original and forwarded messages so deleting an original message never breaks `fileUrl`s in forwarded chats, and OCI objects are purged only when `refCount === 0`.
+
+### 3. Sender Multi-Device Sync for `sendMessage`
+- **Target:** Optional consistency pass (already implemented for `forwardMessage`)
+- **Goal:** Emit `"newMessage"` to `getReceiverSocketIds(senderId)` inside `sendMessage` as well so regular outgoing messages also sync live across `Phone <-> Laptop` (the frontend `handleNewMessage` in `HomePage.jsx` already supports `isFromMe` deduplication).

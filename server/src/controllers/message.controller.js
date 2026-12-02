@@ -9,6 +9,7 @@ import uploadIntentModel from "../models/uploadIntent.model.js";
 import { extractLinkPreview } from "../utils/linkPreview.js";
 import mongoose, { mongo } from "mongoose";
 import userModel from "../models/user.model.js";
+import { Socket } from "socket.io";
 
 
 const getUploadUrl = expressAsyncHandler(async (req, res) => {
@@ -182,9 +183,12 @@ const sendMessage = expressAsyncHandler(async (req, res, next) => {
         lastMessage: newMessage._id
     })
 
-    receiverSocketIds.forEach((socketId) => {
-        io.to(socketId).emit("newMessage", newMessage);
+    const senderSocketIds = getReceiverSocketIds(senderId);
+
+    [...new Set([...receiverSocketIds, ...senderSocketIds])].forEach((sId) => {
+        io.to(sId).emit("newMessage", newMessage);
     })
+
     new ApiResponse(201, true, "Message sent successfully", newMessage).send(res);
 })
 
@@ -317,6 +321,14 @@ const deleteForMe = expressAsyncHandler(async (req, res) => {
     if (!updatedMessage) {
         throw new ErrorHandler(404, "Message not found");
     }
+    const mySocketIds = getReceiverSocketIds(userId);
+    mySocketIds.forEach((sId) => {
+        io.to(sId).emit("messageDeleted", {
+            messageId: updatedMessage._id,
+            conversationId: updatedMessage.conversationId,
+            deleteType: "me"
+        })
+    })
     new ApiResponse(200, true, "Message deleted for you", {
         messageId,
         deletedType: "me"
@@ -386,7 +398,8 @@ const deleteForEveryone = expressAsyncHandler(async (req, res) => {
         ? tombstonedMessage.senderId
         : tombstonedMessage.receiverId;
     const receiverSocketIds = getReceiverSocketIds(receiverId);
-    receiverSocketIds.forEach((sId) => {
+    const senderSocketIds = getReceiverSocketIds(userId);
+    [...new Set([...receiverSocketIds, ...senderSocketIds])].forEach((sId) => {
         io.to(sId).emit("messageDeleted", {
             messageId: tombstonedMessage._id,
             conversationId: tombstonedMessage.conversationId,
@@ -449,14 +462,15 @@ const editMessage = expressAsyncHandler(async (req, res) => {
             ? updatedMessage.senderId
             : updatedMessage.receiverId;
         const receiverSocketIds = getReceiverSocketIds(receiverId);
-        receiverSocketIds.forEach((sId) => {
+        const senderSocketIds = getReceiverSocketIds(userId);
+        [...new Set([...receiverSocketIds, ...senderSocketIds])].forEach((sId) => {
             io.to(sId).emit("messageEdited", {
                 messageId: updatedMessage._id,
                 conversationId: updatedMessage.conversationId,
                 message: updatedMessage.message,
                 isEdited: updatedMessage.isEdited,
                 editedAt: updatedMessage.editedAt,
-                linkPreview: updatedMessage.linkPreview // 👈 Emit to receiver
+                linkPreview: updatedMessage.linkPreview
             });
         });
         return new ApiResponse(200, true, "Message edited successfully", updatedMessage).send(res);

@@ -1079,6 +1079,24 @@ function HomePage() {
                         return u;
                     })
                 );
+            } else if (deleteType === "me") {
+                setMessages((prevMessages) =>
+                    prevMessages.filter((msg) => msg._id !== messageId)
+                );
+
+                setUsers((prevUsers) =>
+                    prevUsers.map((u) => {
+                        if (u.lastMessage?._id !== messageId) return u;
+                        return {
+                            ...u,
+                            lastMessage: {
+                                ...u.lastMessage,
+                                message: "Message deleted for you",
+                                attachments: [],
+                            },
+                        };
+                    })
+                );
             }
         };
 
