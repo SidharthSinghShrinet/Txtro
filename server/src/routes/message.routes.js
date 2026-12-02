@@ -1,5 +1,5 @@
 import Router from "express";
-import { abortUpload, getMessage, getUploadUrl, sendMessage, toggleReaction, deleteForMe, deleteForEveryone, editMessage, getLinkPreview, getSearchMessages, toggleStarMessage, getStarredMessages, forwardMessage } from "../controllers/message.controller.js";
+import { abortUpload, getMessage, getUploadUrl, sendMessage, toggleReaction, deleteForMe, deleteForEveryone, editMessage, getLinkPreview, getSearchMessages, toggleStarMessage, getStarredMessages, forwardMessage, getSharedMedia } from "../controllers/message.controller.js";
 import authenticate from "../middlewares/auth.middleware.js";
 const router = Router();
 
@@ -65,6 +65,11 @@ router.get("/starred", authenticate, getStarredMessages);
 //& @route   POST /api/v1/messages/forward
 //& @access  Private
 router.post("/forward", authenticate, forwardMessage);
+
+//& @desc    Get shared Media, Audio, Docs, or Links for a conversation
+//& @route   GET /api/v1/messages/shared/:contactId?tab=media&before=ISO&beforeId=ObjectId&limit=20
+//& @access  Private
+router.get("/shared/:contactId", authenticate, getSharedMedia);
 
 //& @desc    Getting messages between two users
 //& @route   GET /api/v1/messages/:id

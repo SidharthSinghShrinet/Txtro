@@ -111,4 +111,16 @@ export const forwardMessageApi = (sourceMessageId, targetUsersIds = []) => {
     return apiInstance.post("/messages/forward", { sourceMessageId, targetUsersIds });
 }
 
+export const getSharedMediaApi = (contactId, tab = "media", options = {}, signal) => {
+    const params = new URLSearchParams({ tab });
+    if (options?.before && options?.beforeId) {
+        params.set("before", options.before);
+        params.set("beforeId", options.beforeId);
+    }
+    if (options?.limit) {
+        params.set("limit", String(options.limit));
+    }
+    return apiInstance.get(`/messages/shared/${contactId}?${params.toString()}`, { signal });
+}
+
 

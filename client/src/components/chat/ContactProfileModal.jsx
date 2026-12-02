@@ -1,5 +1,5 @@
 import React, { useEffect } from 'react';
-import { X, Info } from 'lucide-react';
+import { X, Info, FolderOpen, ChevronRight } from 'lucide-react';
 import UserAvatar from '../common/UserAvatar';
 import { formatLastSeen } from '../../utils/date';
 
@@ -17,6 +17,7 @@ const ContactProfileModal = ({
   isOnline = false,
   statusOptions = [],
   onViewAvatar = () => { },
+  onOpenSharedMedia = () => { },
 }) => {
   useEffect(() => {
     if (!isOpen) return;
@@ -101,6 +102,24 @@ const ContactProfileModal = ({
               {contact.bio?.trim() || 'Hey there! I am using Txtro.'}
             </p>
           </div>
+
+          {/* Shared Media, Audio, Docs & Links Trigger */}
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onOpenSharedMedia();
+            }}
+            className="w-full p-3.5 rounded-2xl bg-indigo-50/70 dark:bg-indigo-500/10 hover:bg-indigo-100/80 dark:hover:bg-indigo-500/20 border border-indigo-200/70 dark:border-indigo-500/20 flex items-center justify-between gap-3 text-left transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <FolderOpen size={17} className="text-indigo-600 dark:text-indigo-400 shrink-0" />
+              <span className="text-xs font-semibold text-indigo-950 dark:text-indigo-100 truncate">
+                Media, Audio, Docs &amp; Links
+              </span>
+            </div>
+            <ChevronRight size={16} className="text-indigo-500 shrink-0" />
+          </button>
         </div>
       </div>
     </div>

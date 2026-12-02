@@ -27,6 +27,7 @@ function HomePage() {
     const { socket, onlineUsers } = useSocket();
     const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
     const [isContactModalOpen, setIsContactModalOpen] = useState(false);
+    const [isSharedDrawerOpen, setIsSharedDrawerOpen] = useState(false);
     const [muteModalContact, setMuteModalContact] = useState(null);
     const [forwardingMessage, setForwardingMessage] = useState(null);
     const [isForwarding, setIsForwarding] = useState(false);
@@ -592,9 +593,13 @@ function HomePage() {
                 const confirmedMsg = response?.data?.data;
 
                 // 5. Swap out optimistic message with the confirmed permanent message
-                setMessages((prev) =>
-                    prev.map((msg) => (msg._id === tempId ? confirmedMsg : msg))
-                );
+                // (If Socket.IO already delivered confirmedMsg first, remove tempId to prevent duplicates)
+                setMessages((prev) => {
+                    if (prev.some((m) => m._id === confirmedMsg._id)) {
+                        return prev.filter((msg) => msg._id !== tempId);
+                    }
+                    return prev.map((msg) => (msg._id === tempId ? confirmedMsg : msg));
+                });
 
                 // Update sidebar with confirmed message
                 setUsers((prev) =>
@@ -727,9 +732,12 @@ function HomePage() {
             if (response?.status === 200 || response?.status === 201) {
                 const confirmedMsg = response?.data?.data;
 
-                setMessages((prev) =>
-                    prev.map((msg) => (msg._id === tempId ? confirmedMsg : msg))
-                );
+                setMessages((prev) => {
+                    if (prev.some((m) => m._id === confirmedMsg._id)) {
+                        return prev.filter((msg) => msg._id !== tempId);
+                    }
+                    return prev.map((msg) => (msg._id === tempId ? confirmedMsg : msg));
+                });
 
                 setUsers((prev) =>
                     prev.map((u) => (u._id === selectedUser._id ? { ...u, lastMessage: confirmedMsg } : u))
@@ -956,9 +964,13 @@ function HomePage() {
             const isChatOpen = selectedUser && selectedUser._id === contactId;
 
             if (isChatOpen) {
-                setMessages((prev) =>
-                    prev.some((m) => m._id === incomingMessage._id) ? prev : [...prev, incomingMessage]
-                );
+                setMessages((prev) => {
+                    if (prev.some((m) => m._id === incomingMessage._id)) return prev;
+                    if (incomingMessage.clientTempId && prev.some((m) => m._id === incomingMessage.clientTempId)) {
+                        return prev.map((m) => (m._id === incomingMessage.clientTempId ? incomingMessage : m));
+                    }
+                    return [...prev, incomingMessage];
+                });
 
                 // Tell server to mark incoming message from contact as read immediately
                 if (!isFromMe) {
@@ -1077,24 +1089,6 @@ function HomePage() {
                             };
                         }
                         return u;
-                    })
-                );
-            } else if (deleteType === "me") {
-                setMessages((prevMessages) =>
-                    prevMessages.filter((msg) => msg._id !== messageId)
-                );
-
-                setUsers((prevUsers) =>
-                    prevUsers.map((u) => {
-                        if (u.lastMessage?._id !== messageId) return u;
-                        return {
-                            ...u,
-                            lastMessage: {
-                                ...u.lastMessage,
-                                message: "Message deleted for you",
-                                attachments: [],
-                            },
-                        };
                     })
                 );
             }
@@ -1631,6 +1625,9 @@ function HomePage() {
                             onTogglePin={handleTogglePin}
                             onOpenMuteModal={setMuteModalContact}
                             onUnmuteChat={handleUnmuteChat}
+                            isSharedDrawerOpen={isSharedDrawerOpen}
+                            onOpenSharedDrawer={() => setIsSharedDrawerOpen(true)}
+                            onCloseSharedDrawer={() => setIsSharedDrawerOpen(false)}
                             onDeleteMessage={handleDeleteMessage}
                             onBack={handleBackToSidebar}
                             selectedFiles={selectedFiles}
@@ -1713,6 +1710,7 @@ function HomePage() {
                 isOnline={onlineUsers?.includes(selectedUser?._id)}
                 statusOptions={profileOptions.statusOptions}
                 onViewAvatar={setLightboxAvatarUser}
+                onOpenSharedMedia={() => setIsSharedDrawerOpen(true)}
             />
 
             <AvatarLightbox

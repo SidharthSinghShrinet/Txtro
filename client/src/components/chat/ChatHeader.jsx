@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { ArrowLeft, MoreVertical, Phone, Search, Video, Pin, PinOff, BellOff, Bell, User } from 'lucide-react';
+import { ArrowLeft, MoreVertical, Phone, Search, Video, Pin, PinOff, BellOff, Bell, User, FolderOpen } from 'lucide-react';
 import { formatLastSeen } from '../../utils/date';
 import { isContactMutedActive, formatMuteUntilLabel } from '../../utils/chatPreferences';
 import UserAvatar from '../common/UserAvatar';
@@ -23,6 +23,7 @@ const ChatHeader = ({
   onTogglePin = () => { },
   onOpenMuteModal = () => { },
   onUnmuteChat = () => { },
+  onOpenSharedMedia = () => { },
 }) => {
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const menuRef = useRef(null);
@@ -213,6 +214,18 @@ const ChatHeader = ({
               )}
 
               <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+
+              <button
+                type="button"
+                onClick={() => {
+                  setIsMenuOpen(false);
+                  onOpenSharedMedia();
+                }}
+                className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/70 flex items-center gap-2.5 transition-colors cursor-pointer"
+              >
+                <FolderOpen size={15} className="text-indigo-500" />
+                <span>Shared media, docs &amp; links</span>
+              </button>
 
               <button
                 type="button"

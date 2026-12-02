@@ -183,11 +183,9 @@ const sendMessage = expressAsyncHandler(async (req, res, next) => {
         lastMessage: newMessage._id
     })
 
-    const senderSocketIds = getReceiverSocketIds(senderId);
-
-    [...new Set([...receiverSocketIds, ...senderSocketIds])].forEach((sId) => {
-        io.to(sId).emit("newMessage", newMessage);
-    })
+    receiverSocketIds.forEach((socketId) => {
+        io.to(socketId).emit("newMessage", newMessage);
+    });
 
     new ApiResponse(201, true, "Message sent successfully", newMessage).send(res);
 })
@@ -321,14 +319,6 @@ const deleteForMe = expressAsyncHandler(async (req, res) => {
     if (!updatedMessage) {
         throw new ErrorHandler(404, "Message not found");
     }
-    const mySocketIds = getReceiverSocketIds(userId);
-    mySocketIds.forEach((sId) => {
-        io.to(sId).emit("messageDeleted", {
-            messageId: updatedMessage._id,
-            conversationId: updatedMessage.conversationId,
-            deleteType: "me"
-        })
-    })
     new ApiResponse(200, true, "Message deleted for you", {
         messageId,
         deletedType: "me"
@@ -398,8 +388,7 @@ const deleteForEveryone = expressAsyncHandler(async (req, res) => {
         ? tombstonedMessage.senderId
         : tombstonedMessage.receiverId;
     const receiverSocketIds = getReceiverSocketIds(receiverId);
-    const senderSocketIds = getReceiverSocketIds(userId);
-    [...new Set([...receiverSocketIds, ...senderSocketIds])].forEach((sId) => {
+    receiverSocketIds.forEach((sId) => {
         io.to(sId).emit("messageDeleted", {
             messageId: tombstonedMessage._id,
             conversationId: tombstonedMessage.conversationId,
@@ -462,8 +451,7 @@ const editMessage = expressAsyncHandler(async (req, res) => {
             ? updatedMessage.senderId
             : updatedMessage.receiverId;
         const receiverSocketIds = getReceiverSocketIds(receiverId);
-        const senderSocketIds = getReceiverSocketIds(userId);
-        [...new Set([...receiverSocketIds, ...senderSocketIds])].forEach((sId) => {
+        receiverSocketIds.forEach((sId) => {
             io.to(sId).emit("messageEdited", {
                 messageId: updatedMessage._id,
                 conversationId: updatedMessage.conversationId,
@@ -860,4 +848,121 @@ const forwardMessage = expressAsyncHandler(async (req, res) => {
     }).send(res);
 });
 
-export { sendMessage, getMessage, getUploadUrl, abortUpload, toggleReaction, deleteForMe, deleteForEveryone, editMessage, getLinkPreview, getSearchMessages, toggleStarMessage, getStarredMessages, forwardMessage };
+//& @desc    Get shared Media, Audio, Docs, or Links for a specific conversation (cursor paginated)
+//& @route   GET /api/v1/messages/shared/:contactId?tab=media&before=ISO&beforeId=ObjectId&limit=20
+//& @access  Private
+const getSharedMedia = expressAsyncHandler(async (req, res) => {
+    const userId = req.user._id;
+    const { contactId } = req.params;
+    const { tab = "media", before, beforeId } = req.query;
+    const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 20));
+
+    if (!mongoose.Types.ObjectId.isValid(contactId)) {
+        throw new ErrorHandler(400, "Invalid Contact Id");
+    }
+
+    const validTabs = ["media", "audio", "docs", "links"];
+    if (!validTabs.includes(tab)) {
+        throw new ErrorHandler(400, "Invalid shared tab. Must be media, audio, docs, or links");
+    }
+    const sortedParticipants = [userId.toString(), contactId.toString()].sort();
+
+    const conversation = await conversationModel
+        .findOne({ participants: sortedParticipants })
+        .select("_id")
+        .lean();
+
+    if (!conversation) {
+        return new ApiResponse(200, true, "No shared items found", {
+            results: [],
+            hasMore: false,
+            nextCursor: null
+        }).send(res);
+    }
+
+    const queryFilter = {
+        conversationId: conversation._id,
+        isDeletedForEveryone: { $ne: true },
+        deletedFor: { $ne: userId },
+        $and: []
+    };
+
+    if (tab === "media") {
+        queryFilter.$and.push({
+            messageType: { $in: ["image", "mixed"] },
+            "attachments.mimeType": /^image\//i,
+        })
+    } else if (tab === "audio") {
+        queryFilter.$and.push({
+            messageType: "audio",
+            "attachments.mimeType": /^audio\//i,
+        })
+    } else if (tab === "docs") {
+        queryFilter.$and.push({
+            messageType: { $in: ["document", "mixed"] },
+        })
+    } else if (tab === "links") {
+        queryFilter.$and.push({
+            $or: [
+                { "linkPreview.url": { $ne: null } },
+                { message: /https?:\/\/[^\s]+/i }
+            ]
+        })
+    }
+
+    // Apply 2-field cursor (createdAt, _id) for "Load older"
+    if (before && beforeId && mongoose.Types.ObjectId.isValid(beforeId)) {
+        const cursorDate = new Date(before);
+        if (!Number.isNaN(cursorDate.getTime())) {
+            queryFilter.$and.push({
+                $or: [
+                    { createdAt: { $lt: cursorDate } },
+                    {
+                        createdAt: cursorDate,
+                        _id: { $lt: new mongoose.Types.ObjectId(beforeId) }
+                    }
+                ]
+            })
+        }
+    }
+
+    const matched = await messageModel
+        .find(queryFilter)
+        .sort({ createdAt: - 1, _id: -1 })
+        .limit(limit + 1)
+        .select("_id senderId receiverId message messageType attachments linkPreview createdAt")
+        .lean();
+
+    const hasMore = matched.length > limit;
+    const rawResults = hasMore ? matched.slice(0, limit) : matched;
+
+    // For "mixed" messages, keep only relevant attachments for the active tab
+    const results = rawResults.map((msg) => {
+        if (tab === "media") {
+            return {
+                ...msg,
+                attachments: (msg.attachments || []).filter((a) => a.mimeType?.startsWith("image/"))
+            }
+        }
+        if (tab === "docs") {
+            return {
+                ...msg,
+                attachments: (msg.attachments || []).filter((a) => (!a.mimeType?.startsWith("image/") && !a.mimeType?.startsWith("audio/")))
+            }
+        }
+        return msg;
+    });
+
+    const lastItem = rawResults[rawResults.length - 1];
+    const nextCursor = hasMore && lastItem
+        ? { before: lastItem.createdAt, beforeId: lastItem._id }
+        : null;
+
+    new ApiResponse(200, true, "Shared items fetched successfully", {
+        results,
+        hasMore,
+        nextCursor,
+    }).send(res);
+});
+
+export { sendMessage, getMessage, getUploadUrl, abortUpload, toggleReaction, deleteForMe, deleteForEveryone, editMessage, getLinkPreview, getSearchMessages, toggleStarMessage, getStarredMessages, forwardMessage, getSharedMedia };

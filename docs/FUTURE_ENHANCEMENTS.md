@@ -35,6 +35,29 @@ This document tracks planned architectural optimizations and follow-up enhanceme
 - **Target:** Future storage optimization (only needed if `deleteForEveryone` begins physically purging OCI objects)
 - **Goal:** Track a reference count per OCI `fileKey` across original and forwarded messages so deleting an original message never breaks `fileUrl`s in forwarded chats, and OCI objects are purged only when `refCount === 0`.
 
-### 3. Sender Multi-Device Sync for `sendMessage`
-- **Target:** Optional consistency pass (already implemented for `forwardMessage`)
-- **Goal:** Emit `"newMessage"` to `getReceiverSocketIds(senderId)` inside `sendMessage` as well so regular outgoing messages also sync live across `Phone <-> Laptop` (the frontend `handleNewMessage` in `HomePage.jsx` already supports `isFromMe` deduplication).
+---
+
+## Multi-Device Sync (`Phone <-> Laptop`) — Deferred Rollout 1–2 Actions
+
+- **Already Live:** Profile updates (`user:profile_updated`), Pin/Mute (`chatPreferencesUpdated`), Starred messages (`messageStarredUpdated`), Message Forwarding (`newMessage` to `senderSocketIds`), and Reactions (`messageReactionUpdated`).
+- **Deferred for Dedicated Sync Pass:**
+  - `sendMessage`: Emit `"newMessage"` to `senderSocketIds` with `clientTempId` reconciliation (or exclude the originating `socketId`) so outgoing messages sync live to other open devices without optimistic flicker.
+  - `deleteForMe`: Emit `"messageDeleted"` (`deleteType: "me"`) to `getReceiverSocketIds(userId)` + handle `deleteType === "me"` in `HomePage.jsx`.
+  - `deleteForEveryone`: Include `senderSocketIds` in `"messageDeleted"` broadcast.
+  - `editMessage`: Include `senderSocketIds` in `"messageEdited"` broadcast.
+
+---
+
+## Feature 20 (Shared Media, Audio, Docs & Links Drawer) — Future Enhancements
+
+### 1. Compound Message-Type Index (`{ conversationId: 1, messageType: 1, createdAt: -1 }`)
+- **Target:** 100k+ messages per conversation scale
+- **Goal:** Add `{ conversationId: 1, messageType: 1, createdAt: -1 }` on `messageModel` so querying 5 PDFs or 10 voice notes inside a 100,000-text-message chat skips all text documents directly via index and executes in `~2ms`.
+
+### 2. Per-Tab In-Memory Cache (`useSharedMedia`)
+- **Target:** Future UX / speed polish
+- **Goal:** Cache fetched pages per `(contactId, tab)` in a `Map` (similar to `useGlobalMessageSearch`'s `cacheRef`), invalidated on `newMessage`, `messageDeleted`, or `messageEdited`, for `0ms` instant switching back and forth between `Media`, `Audio`, `Docs`, and `Links`.
+
+### 3. Local-First Storage (IndexedDB / SQLite)
+- **Target:** Future offline-first / PWA pass
+- **Goal:** Cache shared media metadata locally in IndexedDB alongside conversation history so the Shared Media Drawer opens instantaneously offline and reconciles only newer items via delta sync.

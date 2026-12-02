@@ -5,6 +5,7 @@ import MessageBubble from './MessageBubble';
 import MessageInput from './MessageInput';
 import MessageSkeleton from './MessageSkeleton';
 import DateSeparator from './DateSeparator';
+import SharedMediaDrawer from './SharedMediaDrawer';
 import { isSameDay } from '../../utils/date';
 import { useInChatSearch } from '../../hooks/useInChatSearch';
 import { MessageSquareDashed, UploadCloud, ChevronDown, Trash2 } from 'lucide-react';
@@ -34,6 +35,9 @@ const ChatContainer = ({
   onTogglePin = () => { },
   onOpenMuteModal = () => { },
   onUnmuteChat = () => { },
+  isSharedDrawerOpen = false,
+  onOpenSharedDrawer = () => { },
+  onCloseSharedDrawer = () => { },
   onBack = () => { },
   isSending = false,
   selectedFiles = [],
@@ -247,10 +251,15 @@ const ChatContainer = ({
       const isOutgoing = lastMsg.senderId === currentUser?._id;
 
       // Always scroll down if the user sent it, or if they were already at the bottom
-      if (prevLength === 0) {
+      if (prevLength === 0 || isOutgoing) {
         anchorScrollToBottom();
-      } else if (isOutgoing || isNearBottomRef.current) {
-        messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+      } else if (isNearBottomRef.current) {
+        requestAnimationFrame(() => {
+          const el = scrollContainerRef.current;
+          if (el) {
+            el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+          }
+        });
       } else {
         // User was reading old messages: do not disrupt their scroll position! Increment badge count
         setNewMessagesCount((prev) => prev + 1);
@@ -310,6 +319,7 @@ const ChatContainer = ({
   };
 
   return (
+    <div className="flex-1 min-w-0 w-full max-w-full h-full flex overflow-hidden">
     <div
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
@@ -346,6 +356,7 @@ const ChatContainer = ({
         onTogglePin={onTogglePin}
         onOpenMuteModal={onOpenMuteModal}
         onUnmuteChat={onUnmuteChat}
+        onOpenSharedMedia={onOpenSharedDrawer}
       />
 
       {/* Feature 16: In-Chat Search Bar */}
@@ -562,6 +573,16 @@ const ChatContainer = ({
           </div>
         );
       })()}
+    </div>
+
+    <SharedMediaDrawer
+      isOpen={isSharedDrawerOpen}
+      onClose={onCloseSharedDrawer}
+      contact={selectedUser}
+      currentUserId={currentUser?._id}
+      onOpenLightbox={handleOpenLightbox}
+      onJumpToMessage={handleJumpToMessage}
+    />
     </div>
   );
 };
