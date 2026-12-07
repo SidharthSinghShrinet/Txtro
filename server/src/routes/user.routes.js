@@ -12,6 +12,9 @@ import {
   getProfileOptions,
   togglePinChat,
   toggleMuteChat,
+  getVapidPublicKey,
+  subscribePush,
+  unsubscribePush,
 } from "../controllers/user.controller.js";
 import authenticate from "../middlewares/auth.middleware.js";
 const router = Router();
@@ -28,5 +31,8 @@ router.post("/avatar-abort", authenticate, abortAvatarUpload);
 router.get("/profile-options", authenticate, getProfileOptions);
 router.post("/pin/:targetUserId", authenticate, togglePinChat);
 router.post("/mute/:targetUserId", authenticate, toggleMuteChat);
+router.get("/push/vapid-public-key", authenticate, getVapidPublicKey);
+router.post("/push/subscribe", authenticate, subscribePush);
+router.post("/push/unsubscribe", authenticate, unsubscribePush);
 
 export default router;

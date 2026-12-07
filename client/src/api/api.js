@@ -123,4 +123,16 @@ export const getSharedMediaApi = (contactId, tab = "media", options = {}, signal
     return apiInstance.get(`/messages/shared/${contactId}?${params.toString()}`, { signal });
 }
 
+export const getVapidPublicKeyApi = () => {
+    return apiInstance.get("/users/push/vapid-public-key");
+}
+
+export const subscribePushApi = (subscription, userAgent = "") => {
+    return apiInstance.post("/users/push/subscribe", { subscription, userAgent });
+}
+
+export const unsubscribePushApi = (endpoint) => {
+    return apiInstance.post("/users/push/unsubscribe", { endpoint });
+}
+
 

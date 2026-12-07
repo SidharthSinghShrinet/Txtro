@@ -10,6 +10,7 @@ import { extractLinkPreview } from "../utils/linkPreview.js";
 import mongoose, { mongo } from "mongoose";
 import userModel from "../models/user.model.js";
 import { Socket } from "socket.io";
+import { sendPushToUser } from "../utils/webPush.util.js";
 
 
 const getUploadUrl = expressAsyncHandler(async (req, res) => {
@@ -185,6 +186,13 @@ const sendMessage = expressAsyncHandler(async (req, res, next) => {
 
     receiverSocketIds.forEach((socketId) => {
         io.to(socketId).emit("newMessage", newMessage);
+    });
+
+    // Fire-and-forget Web Push notification to User B (if unfocused & unmuted)
+    sendPushToUser({
+        receiverId,
+        sender: req.user,
+        message: newMessage,
     });
 
     new ApiResponse(201, true, "Message sent successfully", newMessage).send(res);
@@ -837,7 +845,13 @@ const forwardMessage = expressAsyncHandler(async (req, res) => {
             const senderSocketIds = getReceiverSocketIds(senderId);
             senderSocketIds.forEach((sId) => {
                 io.to(sId).emit("newMessage", createdMsg);
-            })
+            });
+
+            sendPushToUser({
+                receiverId,
+                sender: req.user,
+                message: createdMsg,
+            });
 
             return createdMsg;
         })

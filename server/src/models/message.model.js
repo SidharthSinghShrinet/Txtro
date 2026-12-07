@@ -166,6 +166,7 @@ const messageSchema = new mongoose.Schema({
 });
 
 messageSchema.index({ conversationId: 1, createdAt: -1 })
+messageSchema.index({ conversationId: 1, receiverId: 1, status: 1, createdAt: -1 })
 messageSchema.index({ starredBy: 1, createdAt: -1 })
 
 export default mongoose.model("Message", messageSchema);

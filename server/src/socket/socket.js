@@ -9,6 +9,17 @@ let io;
 
 const userSocketMap = {};
 
+const focusedSockets = new Set();
+
+export const isUserFocusedOnApp = (userId) => {
+    const sockets = userSocketMap[userId?.toString()];
+    if (!sockets || sockets.size === 0) return false;
+    for (const sId of sockets) {
+        if (focusedSockets.has(sId)) return true;
+    }
+    return false;
+}
+
 export const getReceiverSocketIds = (receiverId) => {
     return userSocketMap[receiverId] ? Array.from(userSocketMap[receiverId]) : [];
 }
@@ -91,6 +102,15 @@ export const initSocket = (server) => {
             })
         });
 
+        // Track whether this browser tab/PWA is actively visible & focused
+        socket.on("client:visibility", ({ isFocused } = {}) => {
+            if (isFocused) {
+                focusedSockets.add(socket.id);
+            } else {
+                focusedSockets.delete(socket.id);
+            }
+        });
+
         // Listen when a user reads an incoming message live
         socket.on("markAsRead", async ({ conversationId, senderId }) => {
             await messageModel.updateMany({ conversationId, receiverId: userId, status: { $ne: "read" } }, { status: "read" })
@@ -107,6 +127,7 @@ export const initSocket = (server) => {
         })
 
         socket.on("disconnect", async () => {
+            focusedSockets.delete(socket.id);
             if (userId && userSocketMap[userId]) {
                 userSocketMap[userId].delete(socket.id);
                 console.log(`User disconnected with userid: ${userId} and socket id: ${socket.id}`);

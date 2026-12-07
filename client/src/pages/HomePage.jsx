@@ -13,7 +13,7 @@ import { useGlobalMessageSearch } from '../hooks/useGlobalMessageSearch';
 import { useStarredMessages } from '../hooks/useStarredMessages';
 import toast from 'react-hot-toast';
 import { getAllUsersWithMetadataApi, getMessagesApi, sendMessageApi, toggleReactionApi, toggleStarMessageApi, togglePinChatApi, toggleMuteChatApi, forwardMessageApi, deleteForMeApi, deleteForEveryoneApi, editMessageApi, updateProfileApi, abortAvatarUploadApi, getProfileOptionsApi } from '../api/api';
-import { sortContactsByPinAndActivity, syncServerClock, getTrueNowMs } from '../utils/chatPreferences';
+import { sortContactsByPinAndActivity, syncServerClock, getTrueNowMs, isContactMutedActive } from '../utils/chatPreferences';
 import { useEffect } from 'react';
 import { uploadFilesDirectlyToCloud, uploadAvatarDirectlyToCloud } from '../utils/fileUpload';
 import {
@@ -21,6 +21,15 @@ import {
     deleteDraftFromStorage,
     getAllDraftFromStorage,
 } from '../utils/draftStorage';
+import {
+    getCurrentPushSubscription,
+    enablePushNotifications,
+    disablePushNotifications,
+    syncExistingPushSubscription,
+    clearChatNotifications,
+    unlockAudioContext,
+    playIncomingMessageChime,
+} from '../utils/pushNotifications';
 
 function HomePage() {
     const { user, setUser, logout } = useAuth();
@@ -89,6 +98,11 @@ function HomePage() {
 
     //All users
     const [users, setUsers] = useState([]);
+    const [isPushEnabled, setIsPushEnabled] = useState(false);
+    const [isPushLoading, setIsPushLoading] = useState(false);
+    const usersRef = useRef(users);
+    usersRef.current = users;
+    const handleSelectUserRef = useRef(null);
 
     // Load saved drafts from IndexedDB on initial mount
     useEffect(() => {
@@ -111,7 +125,19 @@ function HomePage() {
                 console.log(response)
                 if (response?.status === 200) {
                     syncServerClock(response?.headers?.date);
-                    setUsers(response?.data?.data);
+                    const fetchedUsers = response?.data?.data || [];
+                    setUsers(fetchedUsers);
+
+                    // Feature 21: Deep-link directly to sender chat when opened from lock-screen notification
+                    const chatIdFromUrl = new URLSearchParams(window.location.search).get("chat");
+                    if (chatIdFromUrl) {
+                        const target = fetchedUsers.find((u) => u._id === chatIdFromUrl);
+                        if (target) {
+                            setSelectedUser(target);
+                            clearChatNotifications(target._id);
+                        }
+                        window.history.replaceState({}, "", window.location.pathname);
+                    }
                 }
             } catch (error) {
 
@@ -119,6 +145,59 @@ function HomePage() {
             }
         }
         getAllUsers();
+    }, []);
+
+    // Feature 21: Sync existing Web Push subscription state on login/mount
+    useEffect(() => {
+        let isMounted = true;
+        async function initPushState() {
+            if (!user?._id) return;
+            try {
+                const existingSub = await getCurrentPushSubscription();
+                if (isMounted) {
+                    setIsPushEnabled(Boolean(existingSub) && Notification.permission === "granted");
+                }
+                if (existingSub && Notification.permission === "granted") {
+                    await syncExistingPushSubscription();
+                }
+            } catch (err) {
+                console.warn("Push init skipped:", err);
+            }
+        }
+        initPushState();
+        return () => {
+            isMounted = false;
+        };
+    }, [user?._id]);
+
+    // Feature 21: Unlock Web Audio API on first user gesture so incoming message chimes can play
+    useEffect(() => {
+        const handleFirstInteraction = () => {
+            unlockAudioContext();
+        };
+        window.addEventListener("pointerdown", handleFirstInteraction, { once: true });
+        window.addEventListener("keydown", handleFirstInteraction, { once: true });
+        return () => {
+            window.removeEventListener("pointerdown", handleFirstInteraction);
+            window.removeEventListener("keydown", handleFirstInteraction);
+        };
+    }, []);
+
+    // Feature 21: Jump straight to sender chat when tapping notification while app is open in background
+    useEffect(() => {
+        if (!("serviceWorker" in navigator)) return;
+        const handleSwMessage = (event) => {
+            if (event.data?.type === "NOTIFICATION_CLICK" && event.data?.senderId) {
+                const target = usersRef.current.find((u) => u._id === event.data.senderId);
+                if (target && handleSelectUserRef.current) {
+                    handleSelectUserRef.current(target);
+                }
+            }
+        };
+        navigator.serviceWorker.addEventListener("message", handleSwMessage);
+        return () => {
+            navigator.serviceWorker.removeEventListener("message", handleSwMessage);
+        };
     }, []);
 
     // All Messages between LoggedInUser and Selected User
@@ -251,12 +330,13 @@ function HomePage() {
             clearTimeout(typingTimeoutRef.current);
         }
 
-        // 2. Restore incoming contact's draft (text + staged files)
+        // Restore incoming contact's draft (text + staged files)
         const incomingDraft = draftsMap[contact?._id] || null;
         setMessageInput(incomingDraft?.text || "");
         setSelectedFiles(incomingDraft?.files || []);
 
         // Always reset unread counter for this contact to 0
+        clearChatNotifications(contact?._id);
         setUsers((prev) =>
             prev.map((u) =>
                 u?._id === contact?._id
@@ -270,6 +350,45 @@ function HomePage() {
                     : u
             )
         );
+    };
+    handleSelectUserRef.current = handleSelectUser;
+
+    // Feature 21: Toggle browser Web Push notifications (Bell icon) & clean unsubscribe on logout
+    const handleTogglePushNotifications = async () => {
+        if (isPushLoading) return;
+        setIsPushLoading(true);
+        try {
+            if (isPushEnabled) {
+                await disablePushNotifications();
+                setIsPushEnabled(false);
+                toast.success("Push notifications disabled on this device");
+            } else {
+                const result = await enablePushNotifications();
+                if (result.ok) {
+                    setIsPushEnabled(true);
+                    toast.success("Push notifications enabled!");
+                } else if (result.reason === "unsupported") {
+                    toast.error("Push notifications are not supported here (on iPhone, Add to Home Screen first)");
+                } else if (result.reason === "denied") {
+                    toast.error("Notifications are blocked in your browser settings. Please allow them for Txtro.");
+                } else {
+                    toast("Notification permission was dismissed");
+                }
+            }
+        } catch (error) {
+            toast.error(error?.response?.data?.message || error?.message || "Failed to update notifications");
+        } finally {
+            setIsPushLoading(false);
+        }
+    };
+
+    const handleLogout = async () => {
+        try {
+            await disablePushNotifications();
+        } catch {
+            // Proceed with logout even if unsubscribe fails
+        }
+        logout();
     };
 
     // In-app Back Arrow Click Handler (ChatHeader on mobile)
@@ -981,6 +1100,20 @@ function HomePage() {
                 }
             }
 
+            // Feature 21: Play soft incoming chime when chat isn't actively focused & sender isn't muted
+            if (!isFromMe) {
+                const senderContact = usersRef.current.find((u) => u._id === contactId);
+                const isSenderMuted = senderContact ? isContactMutedActive(senderContact) : false;
+                const isActivelyViewingThisChat =
+                    isChatOpen && document.visibilityState === "visible" && document.hasFocus();
+
+                if (!isSenderMuted && !isActivelyViewingThisChat) {
+                    playIncomingMessageChime();
+                } else if (isActivelyViewingThisChat) {
+                    clearChatNotifications(contactId);
+                }
+            }
+
             // Update lastMessage and unreadCount in sidebar (keeping pinned chats locked at top)
             setUsers((prevUsers) =>
                 sortContactsByPinAndActivity(
@@ -1582,10 +1715,13 @@ function HomePage() {
                         isLoadingMoreMessages={isLoadingMoreMessages}
                         onLoadMoreMessages={loadMoreMessages}
                         onSelectMessageResult={handleSelectGlobalSearchResult}
-                        onLogout={logout}
+                        onLogout={handleLogout}
                         onOpenProfile={handleOpenProfileModal}
                         onViewAvatar={setLightboxAvatarUser}
                         draftsMap={draftsMap}
+                        isPushEnabled={isPushEnabled}
+                        isPushLoading={isPushLoading}
+                        onTogglePush={handleTogglePushNotifications}
                         isVaultOpen={isVaultOpen}
                         onToggleVault={() => setIsVaultOpen((prev) => !prev)}
                         vaultCategory={vaultCategory}

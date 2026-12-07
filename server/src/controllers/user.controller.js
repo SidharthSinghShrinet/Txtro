@@ -665,4 +665,89 @@ const toggleMuteChat = expressAsyncHandler(async (req, res) => {
   }).send(res);
 });
 
-export { registerUser, loginUser, logoutUser, getLoggedInUser, getAllUsers, getAllUsersWithMetadata, getAvatarPreSignedUrl, updateProfile, abortAvatarUpload, getProfileOptions, togglePinChat, toggleMuteChat };
+//& @desc    Get VAPID Public Key for Web Push subscription
+//& @route   GET /api/v1/users/push/vapid-public-key
+//& @access  Private
+const getVapidPublicKey = expressAsyncHandler(async (req, res) => {
+  const publicKey = process.env.VAPID_PUBLIC_KEY || "";
+  if (!publicKey) {
+    throw new ErrorHandler(503, "Web push is not configured on the server");
+  }
+  new ApiResponse(200, true, "VAPID public key fetched", { publicKey }).send(res);
+});
+
+//& @desc    Save/refresh a browser's Web Push subscription for logged-in user into the Database
+//& @route   POST /api/v1/users/push/subscribe
+//& @access  Private
+const subscribePush = expressAsyncHandler(async (req, res) => {
+  const userId = req.user._id;
+  const { subscription, userAgent = "" } = req.body;
+  if (!subscription?.endpoint || !subscription?.keys?.p256dh || !subscription?.keys?.auth) {
+    throw new ErrorHandler(400, "Valid Web Push subscription object is required");
+  }
+
+  const endpoint = subscription.endpoint.trim();
+
+  // Security & Multi-Account hygiene: if another user previously used this same browser,
+  // detach this browser endpoint from that old account so User B doesn't receive User X's alerts.
+  await userModel.updateMany(
+    { _id: { $ne: userId }, "pushSubscriptions.endpoint": endpoint },
+    {
+      $pull: { pushSubscriptions: { endpoint } }
+    }
+  );
+
+  // Atomic pipeline update: remove duplicate endpoint (if any) and append fresh subscription
+  const newSub = {
+    endpoint,
+    keys: {
+      p256dh: subscription.keys.p256dh,
+      auth: subscription.keys.auth
+    },
+    userAgent: String(userAgent).slice(0, 250),
+    createdAt: new Date()
+  };
+
+  await userModel.findOneAndUpdate(
+    { _id: userId },
+    [
+      {
+        $set: {
+          pushSubscriptions: {
+            $concatArrays: [
+              {
+                $filter: {
+                  input: { $ifNull: ["$pushSubscriptions", []] },
+                  as: "sub",
+                  cond: { $ne: ["$$sub.endpoint", endpoint] }
+                }
+              },
+              [newSub]
+            ]
+          }
+        }
+      }
+    ],
+    { new: true, updatePipeline: true }
+  );
+
+  new ApiResponse(200, true, "Push notifications enabled", { subscribed: true }).send(res);
+});
+
+//& @desc    Remove a browser's Web Push subscription (Disable Bell / Logout) from Database
+//& @route   POST /api/v1/users/push/unsubscribe
+//& @access  Private
+const unsubscribePush = expressAsyncHandler(async (req, res) => {
+  const userId = req.user._id;
+  const { endpoint } = req.body;
+  if (!endpoint) {
+    throw new ErrorHandler(400, "Subscription endpoint is required");
+  }
+  await userModel.findByIdAndUpdate(userId, {
+    $pull: { pushSubscriptions: { endpoint: endpoint.trim() } }
+  });
+
+  new ApiResponse(200, true, "Push notifications disabled", { subscribed: false }).send(res);
+});
+
+export { registerUser, loginUser, logoutUser, getLoggedInUser, getAllUsers, getAllUsersWithMetadata, getAvatarPreSignedUrl, updateProfile, abortAvatarUpload, getProfileOptions, togglePinChat, toggleMuteChat, getVapidPublicKey, subscribePush, unsubscribePush };

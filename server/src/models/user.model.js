@@ -89,6 +89,27 @@ const userModel = new mongoose.Schema(
           default: Date.now,
         }
       }
+    ],
+    pushSubscriptions: [
+      {
+        _id: false,
+        endpoint: {
+          type: String,
+          required: true
+        },
+        keys: {
+          p256dh: { type: String, required: true },
+          auth: { type: String, required: true }
+        },
+        userAgent: {
+          type: String,
+          default: ""
+        },
+        createdAt: {
+          type: Date,
+          default: Date.now
+        }
+      }
     ]
   },
   {
