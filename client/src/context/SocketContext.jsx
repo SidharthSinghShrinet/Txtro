@@ -35,9 +35,25 @@ export const SocketProvider = ({ children }) => {
 
             newSocket.on("getOnlineUsers", (users) => {
                 setOnlineUsers(users);
-            })
+            });
+
+            // Feature 21: Track whether user is actively focused on Txtro to suppress lock-screen pushes
+            const sendVisibility = () => {
+                if (!newSocket.connected) return;
+                const isFocused = document.visibilityState === "visible" && document.hasFocus();
+                newSocket.emit("client:visibility", { isFocused });
+            };
+
+            newSocket.on("connect", sendVisibility);
+            document.addEventListener("visibilitychange", sendVisibility);
+            window.addEventListener("focus", sendVisibility);
+            window.addEventListener("blur", sendVisibility);
 
             return () => {
+                document.removeEventListener("visibilitychange", sendVisibility);
+                window.removeEventListener("focus", sendVisibility);
+                window.removeEventListener("blur", sendVisibility);
+                newSocket.off("connect", sendVisibility);
                 newSocket.close();
                 setSocket(null);
             }

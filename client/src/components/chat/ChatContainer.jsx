@@ -1,9 +1,13 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import ChatHeader from './ChatHeader';
+import InChatSearchBar from './InChatSearchBar';
 import MessageBubble from './MessageBubble';
 import MessageInput from './MessageInput';
+import MessageSkeleton from './MessageSkeleton';
 import DateSeparator from './DateSeparator';
+import SharedMediaDrawer from './SharedMediaDrawer';
 import { isSameDay } from '../../utils/date';
+import { useInChatSearch } from '../../hooks/useInChatSearch';
 import { MessageSquareDashed, UploadCloud, ChevronDown, Trash2 } from 'lucide-react';
 
 // yet-another-react-lightbox + plugins & styles
@@ -20,11 +24,20 @@ const ChatContainer = ({
   isOnline = false,
   isTyping = false,
   messages = [],
+  isLoadingMessages = false,
   messageText = '',
   onMessageChange = () => { },
   onSendMessage = () => { },
   onSendAudio = () => { },
   onToggleReaction = () => { },
+  onToggleStar = () => { },
+  onForwardClick = () => { },
+  onTogglePin = () => { },
+  onOpenMuteModal = () => { },
+  onUnmuteChat = () => { },
+  isSharedDrawerOpen = false,
+  onOpenSharedDrawer = () => { },
+  onCloseSharedDrawer = () => { },
   onBack = () => { },
   isSending = false,
   selectedFiles = [],
@@ -40,6 +53,10 @@ const ChatContainer = ({
   onStartEdit = () => { },
   onCancelEdit = () => { },
   onDeleteMessage = () => { },
+  onOpenContactProfile = () => { },
+  statusOptions = [],
+  pendingJumpMessageId = null,
+  onClearPendingJump = () => { },
 }) => {
   const messagesEndRef = useRef(null);
   const scrollContainerRef = useRef(null);
@@ -53,22 +70,87 @@ const ChatContainer = ({
   const isNearBottomRef = useRef(true);
   const prevMessagesLengthRef = useRef(messages.length);
 
-  // Jump-to-message Highlight Pulse State (Phase 11)
+  // Jump-to-message Highlight Pulse State & Shared CLS Scroll Anchor (Phase 11, 16)
   const [highlightedMessageId, setHighlightedMessageId] = useState(null);
   const highlightTimerRef = useRef(null);
+  const scrollAnchorCleanupRef = useRef(null);
 
-  const handleJumpToMessage = (targetMessageId) => {
+  const attachScrollAnchor = useCallback((onRelayout) => {
+    if (scrollAnchorCleanupRef.current) {
+      scrollAnchorCleanupRef.current();
+      scrollAnchorCleanupRef.current = null;
+    }
+
+    const container = scrollContainerRef.current;
+    if (!container) return;
+
+    const cleanup = () => {
+      container.removeEventListener('load', onRelayout, true);
+      container.removeEventListener('wheel', cleanup);
+      container.removeEventListener('touchstart', cleanup);
+      clearTimeout(unlockTimer);
+      if (scrollAnchorCleanupRef.current === cleanup) {
+        scrollAnchorCleanupRef.current = null;
+      }
+    };
+
+    container.addEventListener('load', onRelayout, true);
+    container.addEventListener('wheel', cleanup, { passive: true });
+    container.addEventListener('touchstart', cleanup, { passive: true });
+    const unlockTimer = setTimeout(cleanup, 1500);
+    scrollAnchorCleanupRef.current = cleanup;
+  }, []);
+
+  const anchorScrollToBottom = useCallback(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
+    attachScrollAnchor(() => {
+      messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
+    });
+  }, [attachScrollAnchor]);
+
+  const handleJumpToMessage = useCallback((targetMessageId, { instant = false } = {}) => {
     if (!targetMessageId) return;
     const el = document.getElementById(`msg-${targetMessageId}`);
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      setHighlightedMessageId(targetMessageId);
-      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
-      highlightTimerRef.current = setTimeout(() => {
-        setHighlightedMessageId(null);
-      }, 2000);
-    }
-  };
+    if (!el) return;
+
+    el.scrollIntoView({ behavior: instant ? 'auto' : 'smooth', block: 'center' });
+    setHighlightedMessageId(targetMessageId);
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = setTimeout(() => {
+      setHighlightedMessageId(null);
+    }, 2000);
+
+    attachScrollAnchor(() => {
+      const targetEl = document.getElementById(`msg-${targetMessageId}`);
+      if (targetEl) {
+        targetEl.scrollIntoView({ behavior: 'auto', block: 'center' });
+      }
+    });
+  }, [attachScrollAnchor]);
+
+  const handleClearHighlight = useCallback(() => {
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    setHighlightedMessageId(null);
+  }, []);
+
+  // Feature 16: In-Chat Search Hook (0 API calls — pure in-memory)
+  const {
+    isSearchOpen,
+    searchQuery: inChatSearchQuery,
+    matchedCount,
+    activeMatchPosition,
+    activeMessageId,
+    openSearch,
+    closeSearch,
+    handleSearchChange,
+    goToOlderMatch,
+    goToNewerMatch,
+  } = useInChatSearch({
+    messages,
+    conversationKey: selectedUser?._id,
+    onJumpToMessage: handleJumpToMessage,
+    onClearHighlight: handleClearHighlight,
+  });
 
   // YARL Lightbox Carousel State
   const [lightboxIndex, setLightboxIndex] = useState(-1);
@@ -124,39 +206,69 @@ const ChatContainer = ({
     }, 120);
   };
 
-  // Auto-scroll when switching contacts
+  const pendingJumpRef = useRef(pendingJumpMessageId);
+  useEffect(() => {
+    pendingJumpRef.current = pendingJumpMessageId;
+  }, [pendingJumpMessageId]);
+
+  // Auto-scroll when switching contacts (skip if jumping to a global search result)
   useEffect(() => {
     setNewMessagesCount(0);
     setShowScrollBottom(false);
     isNearBottomRef.current = true;
     prevMessagesLengthRef.current = 0;
+    if (pendingJumpRef.current) return;
     const timer = setTimeout(() => {
-      messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
+      anchorScrollToBottom();
     }, 40);
     return () => clearTimeout(timer);
-  }, [selectedUser?._id]);
+  }, [selectedUser?._id, anchorScrollToBottom]);
+
+  // Jump directly to a message selected from Global Sidebar Search once messages load
+  useEffect(() => {
+    if (!pendingJumpMessageId || messages.length === 0) return;
+    const exists = messages.some((m) => m._id === pendingJumpMessageId);
+    if (!exists) return;
+
+    const timer = setTimeout(() => {
+      handleJumpToMessage(pendingJumpMessageId, { instant: true });
+      onClearPendingJump();
+    }, 80);
+    return () => clearTimeout(timer);
+  }, [pendingJumpMessageId, messages, handleJumpToMessage, onClearPendingJump]);
 
   // Intelligent auto-scroll for new messages & typing
   useEffect(() => {
     const prevLength = prevMessagesLengthRef.current;
     prevMessagesLengthRef.current = messages.length;
 
+    if (pendingJumpMessageId && messages.some((m) => m._id === pendingJumpMessageId)) {
+      return;
+    }
+
     if (messages.length > prevLength && messages.length > 0) {
       const lastMsg = messages[messages.length - 1];
       const isOutgoing = lastMsg.senderId === currentUser?._id;
 
       // Always scroll down if the user sent it, or if they were already at the bottom
-      if (isOutgoing || isNearBottomRef.current) {
-        messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+      if (prevLength === 0 || isOutgoing) {
+        anchorScrollToBottom();
+      } else if (isNearBottomRef.current) {
+        requestAnimationFrame(() => {
+          const el = scrollContainerRef.current;
+          if (el) {
+            el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+          }
+        });
       } else {
         // User was reading old messages: do not disrupt their scroll position! Increment badge count
         setNewMessagesCount((prev) => prev + 1);
       }
     } else if (messages.length > 0 && prevLength === 0) {
       // First load of messages for this conversation
-      messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
+      anchorScrollToBottom();
     }
-  }, [messages, currentUser?._id]);
+  }, [messages, currentUser?._id, pendingJumpMessageId, anchorScrollToBottom]);
 
   useEffect(() => {
     if (isTyping && isNearBottomRef.current) {
@@ -207,6 +319,7 @@ const ChatContainer = ({
   };
 
   return (
+    <div className="flex-1 min-w-0 w-full max-w-full h-full flex overflow-hidden">
     <div
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
@@ -236,6 +349,26 @@ const ChatContainer = ({
         isOnline={isOnline}
         isTyping={isTyping}
         onBack={onBack}
+        onOpenContactProfile={onOpenContactProfile}
+        onToggleSearch={() => (isSearchOpen ? closeSearch() : openSearch())}
+        isSearchOpen={isSearchOpen}
+        statusOptions={statusOptions}
+        onTogglePin={onTogglePin}
+        onOpenMuteModal={onOpenMuteModal}
+        onUnmuteChat={onUnmuteChat}
+        onOpenSharedMedia={onOpenSharedDrawer}
+      />
+
+      {/* Feature 16: In-Chat Search Bar */}
+      <InChatSearchBar
+        isOpen={isSearchOpen}
+        searchQuery={inChatSearchQuery}
+        matchedCount={matchedCount}
+        activeMatchPosition={activeMatchPosition}
+        onSearchChange={handleSearchChange}
+        onOlderMatch={goToOlderMatch}
+        onNewerMatch={goToNewerMatch}
+        onClose={closeSearch}
       />
 
       {/* Messages Scrollable Area Wrapper */}
@@ -245,7 +378,9 @@ const ChatContainer = ({
           onScroll={handleScroll}
           className="flex-1 min-w-0 w-full max-w-full overflow-y-auto overflow-x-hidden p-3 sm:p-6 space-y-2"
         >
-          {messages.length === 0 ? (
+          {isLoadingMessages ? (
+            <MessageSkeleton />
+          ) : messages.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center text-center p-6 text-slate-500">
               <div className="w-14 h-14 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex items-center justify-center mb-3 shadow-xs">
                 <MessageSquareDashed size={24} className="text-indigo-500 dark:text-indigo-400" />
@@ -258,6 +393,11 @@ const ChatContainer = ({
           ) : (
             messages.map((msg, index) => {
               const isOutgoing = msg.senderId === currentUser?._id;
+              const isStarred = Boolean(
+                Array.isArray(msg.starredBy) &&
+                currentUser?._id &&
+                msg.starredBy.some((id) => (id?._id || id)?.toString() === currentUser._id.toString())
+              );
               const prevMsg = index > 0 ? messages[index - 1] : null;
               const showDateSeparator = !prevMsg || !isSameDay(prevMsg.createdAt, msg.createdAt);
 
@@ -277,10 +417,16 @@ const ChatContainer = ({
                     replySnapshot={msg.replySnapshot}
                     isDeletedForEveryone={msg.isDeletedForEveryone || false}
                     isEdited={msg.isEdited || false}
+                    isForwarded={msg.isForwarded || false}
+                    isStarred={isStarred}
                     linkPreview={msg.linkPreview || null}
                     isHighlighted={highlightedMessageId === msg._id}
+                    searchQuery={inChatSearchQuery}
+                    isActiveSearchMatch={activeMessageId === msg._id}
                     currentUserId={currentUser?._id}
                     onToggleReaction={onToggleReaction}
+                    onToggleStar={() => onToggleStar(msg._id)}
+                    onForwardClick={() => onForwardClick(msg)}
                     onSelectReply={() => onSelectReply(msg)}
                     onDeleteClick={() => setConfirmDeleteMessage(msg)}
                     onEditClick={() => onStartEdit(msg)}
@@ -427,6 +573,16 @@ const ChatContainer = ({
           </div>
         );
       })()}
+    </div>
+
+    <SharedMediaDrawer
+      isOpen={isSharedDrawerOpen}
+      onClose={onCloseSharedDrawer}
+      contact={selectedUser}
+      currentUserId={currentUser?._id}
+      onOpenLightbox={handleOpenLightbox}
+      onJumpToMessage={handleJumpToMessage}
+    />
     </div>
   );
 };

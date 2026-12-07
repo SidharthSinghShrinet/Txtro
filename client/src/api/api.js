@@ -55,4 +55,84 @@ export const getLinkPreviewApi = (url) => {
     return apiInstance.get(`/messages/link-preview?url=${encodeURIComponent(url)}`);
 }
 
+export const getAvatarPresignedUrlApi = (originalFileName, mimeType) => {
+    return apiInstance.post("/users/avatar-presigned-url", { originalFileName, mimeType });
+}
+
+export const updateProfileApi = (profileData) => {
+    return apiInstance.put("/users/profile", profileData);
+}
+
+export const abortAvatarUploadApi = (payload) => {
+    return apiInstance.post("/users/avatar-abort", payload);
+}
+
+export const getProfileOptionsApi = () => {
+    return apiInstance.get("/users/profile-options");
+}
+
+export const searchMessagesApi = (query, options = {}, signal) => {
+    const params = new URLSearchParams({ q: query });
+    if (options?.before && options?.beforeId) {
+        params.set("before", options.before);
+        params.set("beforeId", options.beforeId);
+    }
+    if (options?.limit) {
+        params.set("limit", String(options.limit));
+    }
+    return apiInstance.get(`/messages/search?${params.toString()}`, { signal });
+}
+
+export const toggleStarMessageApi = (messageId) => {
+    return apiInstance.post(`/messages/star/${messageId}`);
+}
+
+export const getStarredMessagesApi = (category = "all", options = {}, signal) => {
+    const params = new URLSearchParams({ category });
+    if (options?.before && options?.beforeId) {
+        params.set("before", options.before);
+        params.set("beforeId", options.beforeId);
+    }
+    if (options?.limit) {
+        params.set("limit", String(options.limit));
+    }
+    return apiInstance.get(`/messages/starred?${params.toString()}`, { signal });
+}
+
+export const togglePinChatApi = (targetUserId) => {
+    return apiInstance.post(`/users/pin/${targetUserId}`);
+}
+
+export const toggleMuteChatApi = (targetUserId, payload = {}) => {
+    return apiInstance.post(`/users/mute/${targetUserId}`, payload);
+}
+
+export const forwardMessageApi = (sourceMessageId, targetUsersIds = []) => {
+    return apiInstance.post("/messages/forward", { sourceMessageId, targetUsersIds });
+}
+
+export const getSharedMediaApi = (contactId, tab = "media", options = {}, signal) => {
+    const params = new URLSearchParams({ tab });
+    if (options?.before && options?.beforeId) {
+        params.set("before", options.before);
+        params.set("beforeId", options.beforeId);
+    }
+    if (options?.limit) {
+        params.set("limit", String(options.limit));
+    }
+    return apiInstance.get(`/messages/shared/${contactId}?${params.toString()}`, { signal });
+}
+
+export const getVapidPublicKeyApi = () => {
+    return apiInstance.get("/users/push/vapid-public-key");
+}
+
+export const subscribePushApi = (subscription, userAgent = "") => {
+    return apiInstance.post("/users/push/subscribe", { subscription, userAgent });
+}
+
+export const unsubscribePushApi = (endpoint) => {
+    return apiInstance.post("/users/push/unsubscribe", { endpoint });
+}
+
 

@@ -2,25 +2,77 @@ import React, { useRef, useState } from 'react';
 import Sidebar from '../components/chat/Sidebar';
 import ChatContainer from '../components/chat/ChatContainer';
 import NoChatSelected from '../components/chat/NoChatSelected';
+import ProfileEditModal from '../components/chat/ProfileEditModal';
+import ContactProfileModal from '../components/chat/ContactProfileModal';
+import MuteDurationModal from '../components/chat/MuteDurationModal';
+import ForwardMessageModal from '../components/chat/ForwardMessageModal';
+import AvatarLightbox from '../components/common/AvatarLightbox';
 import { useAuth } from '../context/AuthContext';
 import { useSocket } from '../context/SocketContext';
+import { useGlobalMessageSearch } from '../hooks/useGlobalMessageSearch';
+import { useStarredMessages } from '../hooks/useStarredMessages';
 import toast from 'react-hot-toast';
-import { getAllUsersWithMetadataApi, getMessagesApi, sendMessageApi, toggleReactionApi, deleteForMeApi, deleteForEveryoneApi, editMessageApi } from '../api/api';
+import { getAllUsersWithMetadataApi, getMessagesApi, sendMessageApi, toggleReactionApi, toggleStarMessageApi, togglePinChatApi, toggleMuteChatApi, forwardMessageApi, deleteForMeApi, deleteForEveryoneApi, editMessageApi, updateProfileApi, abortAvatarUploadApi, getProfileOptionsApi } from '../api/api';
+import { sortContactsByPinAndActivity, syncServerClock, getTrueNowMs, isContactMutedActive } from '../utils/chatPreferences';
 import { useEffect } from 'react';
-import { uploadFilesDirectlyToCloud } from '../utils/fileUpload';
+import { uploadFilesDirectlyToCloud, uploadAvatarDirectlyToCloud } from '../utils/fileUpload';
 import {
     saveDraftToStorage,
     deleteDraftFromStorage,
     getAllDraftFromStorage,
 } from '../utils/draftStorage';
+import {
+    getCurrentPushSubscription,
+    enablePushNotifications,
+    disablePushNotifications,
+    syncExistingPushSubscription,
+    clearChatNotifications,
+    unlockAudioContext,
+    playIncomingMessageChime,
+} from '../utils/pushNotifications';
 
 function HomePage() {
-    const { user, logout } = useAuth();
+    const { user, setUser, logout } = useAuth();
     const { socket, onlineUsers } = useSocket();
+    const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
+    const [isContactModalOpen, setIsContactModalOpen] = useState(false);
+    const [isSharedDrawerOpen, setIsSharedDrawerOpen] = useState(false);
+    const [muteModalContact, setMuteModalContact] = useState(null);
+    const [forwardingMessage, setForwardingMessage] = useState(null);
+    const [isForwarding, setIsForwarding] = useState(false);
+    const [lightboxAvatarUser, setLightboxAvatarUser] = useState(null);
+    const [isUpdatingProfile, setIsUpdatingProfile] = useState(false);
+    const [profileOptions, setProfileOptions] = useState({ statusOptions: [], maxBioLength: 120 });
 
     // Pure UI state placeholders (You can replace/wire with your API data)
     const [selectedUser, setSelectedUser] = useState(null);
+    const [pendingJumpMessageId, setPendingJumpMessageId] = useState(null);
     const [searchQuery, setSearchQuery] = useState('');
+    const {
+        globalSearchResults,
+        hasMoreMessages,
+        isSearchingMessages,
+        isLoadingMoreMessages,
+        loadMoreMessages,
+        triggerImmediateSearch,
+        syncNewMessageInSearch,
+        syncDeletedMessageInSearch,
+        syncEditedMessageInSearch,
+    } = useGlobalMessageSearch(searchQuery);
+    const {
+        isVaultOpen,
+        setIsVaultOpen,
+        activeCategory: vaultCategory,
+        setActiveCategory: setVaultCategory,
+        starredMessages,
+        hasMoreStarred,
+        isLoadingStarred,
+        isLoadingMoreStarred,
+        loadMoreStarred,
+        syncStarredUpdate,
+        syncDeletedStarredMessage,
+        syncEditedStarredMessage,
+    } = useStarredMessages();
     const [messageInput, setMessageInput] = useState('');
     const [replyingToMessage, setReplyingToMessage] = useState(null);
     const [editingMessage, setEditingMessage] = useState(null);
@@ -46,6 +98,11 @@ function HomePage() {
 
     //All users
     const [users, setUsers] = useState([]);
+    const [isPushEnabled, setIsPushEnabled] = useState(false);
+    const [isPushLoading, setIsPushLoading] = useState(false);
+    const usersRef = useRef(users);
+    usersRef.current = users;
+    const handleSelectUserRef = useRef(null);
 
     // Load saved drafts from IndexedDB on initial mount
     useEffect(() => {
@@ -67,7 +124,20 @@ function HomePage() {
                 const response = await getAllUsersWithMetadataApi();
                 console.log(response)
                 if (response?.status === 200) {
-                    setUsers(response?.data?.data);
+                    syncServerClock(response?.headers?.date);
+                    const fetchedUsers = response?.data?.data || [];
+                    setUsers(fetchedUsers);
+
+                    // Feature 21: Deep-link directly to sender chat when opened from lock-screen notification
+                    const chatIdFromUrl = new URLSearchParams(window.location.search).get("chat");
+                    if (chatIdFromUrl) {
+                        const target = fetchedUsers.find((u) => u._id === chatIdFromUrl);
+                        if (target) {
+                            setSelectedUser(target);
+                            clearChatNotifications(target._id);
+                        }
+                        window.history.replaceState({}, "", window.location.pathname);
+                    }
                 }
             } catch (error) {
 
@@ -77,16 +147,78 @@ function HomePage() {
         getAllUsers();
     }, []);
 
+    // Feature 21: Sync existing Web Push subscription state on login/mount
+    useEffect(() => {
+        let isMounted = true;
+        async function initPushState() {
+            if (!user?._id) return;
+            try {
+                const existingSub = await getCurrentPushSubscription();
+                if (isMounted) {
+                    setIsPushEnabled(Boolean(existingSub) && Notification.permission === "granted");
+                }
+                if (existingSub && Notification.permission === "granted") {
+                    await syncExistingPushSubscription();
+                }
+            } catch (err) {
+                console.warn("Push init skipped:", err);
+            }
+        }
+        initPushState();
+        return () => {
+            isMounted = false;
+        };
+    }, [user?._id]);
+
+    // Feature 21: Unlock Web Audio API on first user gesture so incoming message chimes can play
+    useEffect(() => {
+        const handleFirstInteraction = () => {
+            unlockAudioContext();
+        };
+        window.addEventListener("pointerdown", handleFirstInteraction, { once: true });
+        window.addEventListener("keydown", handleFirstInteraction, { once: true });
+        return () => {
+            window.removeEventListener("pointerdown", handleFirstInteraction);
+            window.removeEventListener("keydown", handleFirstInteraction);
+        };
+    }, []);
+
+    // Feature 21: Jump straight to sender chat when tapping notification while app is open in background
+    useEffect(() => {
+        if (!("serviceWorker" in navigator)) return;
+        const handleSwMessage = (event) => {
+            if (event.data?.type === "NOTIFICATION_CLICK" && event.data?.senderId) {
+                const target = usersRef.current.find((u) => u._id === event.data.senderId);
+                if (target && handleSelectUserRef.current) {
+                    handleSelectUserRef.current(target);
+                }
+            }
+        };
+        navigator.serviceWorker.addEventListener("message", handleSwMessage);
+        return () => {
+            navigator.serviceWorker.removeEventListener("message", handleSwMessage);
+        };
+    }, []);
+
     // All Messages between LoggedInUser and Selected User
     const [messages, setMessages] = useState([]);
+    const [isLoadingMessages, setIsLoadingMessages] = useState(false);
 
     // Sample messages (Replace with your actual messages from GET /api/v1/messages/:id)
+    const selectedUserId = selectedUser?._id;
     useEffect(() => {
+        let isCancelled = false;
+
         async function getMessages() {
-            if (!selectedUser) return;
+            if (!selectedUserId) {
+                setIsLoadingMessages(false);
+                return;
+            }
+            setIsLoadingMessages(true);
             setMessages([]);
             try {
-                const response = await getMessagesApi(selectedUser?._id);
+                const response = await getMessagesApi(selectedUserId);
+                if (isCancelled) return;
                 if (response?.status === 200) {
                     const fetchedMessages = response?.data?.data || [];
                     setMessages(fetchedMessages);
@@ -98,7 +230,7 @@ function HomePage() {
                     // Ensure unread counter is reset & lastMessage strictly mirrors DB source of truth
                     setUsers((prev) =>
                         prev.map((u) =>
-                            u?._id === selectedUser?._id
+                            u?._id === selectedUserId
                                 ? {
                                     ...u,
                                     unreadCount: 0,
@@ -109,11 +241,21 @@ function HomePage() {
                     );
                 }
             } catch (error) {
-                toast.error(error?.response?.data?.message || error?.message)
+                if (!isCancelled) {
+                    toast.error(error?.response?.data?.message || error?.message);
+                }
+            } finally {
+                if (!isCancelled) {
+                    setIsLoadingMessages(false);
+                }
             }
         }
         getMessages();
-    }, [selectedUser]);
+
+        return () => {
+            isCancelled = true;
+        };
+    }, [selectedUserId]);
 
 
     // Unified cleanup & state restoration when returning to sidebar
@@ -188,12 +330,13 @@ function HomePage() {
             clearTimeout(typingTimeoutRef.current);
         }
 
-        // 2. Restore incoming contact's draft (text + staged files)
+        // Restore incoming contact's draft (text + staged files)
         const incomingDraft = draftsMap[contact?._id] || null;
         setMessageInput(incomingDraft?.text || "");
         setSelectedFiles(incomingDraft?.files || []);
 
         // Always reset unread counter for this contact to 0
+        clearChatNotifications(contact?._id);
         setUsers((prev) =>
             prev.map((u) =>
                 u?._id === contact?._id
@@ -207,6 +350,45 @@ function HomePage() {
                     : u
             )
         );
+    };
+    handleSelectUserRef.current = handleSelectUser;
+
+    // Feature 21: Toggle browser Web Push notifications (Bell icon) & clean unsubscribe on logout
+    const handleTogglePushNotifications = async () => {
+        if (isPushLoading) return;
+        setIsPushLoading(true);
+        try {
+            if (isPushEnabled) {
+                await disablePushNotifications();
+                setIsPushEnabled(false);
+                toast.success("Push notifications disabled on this device");
+            } else {
+                const result = await enablePushNotifications();
+                if (result.ok) {
+                    setIsPushEnabled(true);
+                    toast.success("Push notifications enabled!");
+                } else if (result.reason === "unsupported") {
+                    toast.error("Push notifications are not supported here (on iPhone, Add to Home Screen first)");
+                } else if (result.reason === "denied") {
+                    toast.error("Notifications are blocked in your browser settings. Please allow them for Txtro.");
+                } else {
+                    toast("Notification permission was dismissed");
+                }
+            }
+        } catch (error) {
+            toast.error(error?.response?.data?.message || error?.message || "Failed to update notifications");
+        } finally {
+            setIsPushLoading(false);
+        }
+    };
+
+    const handleLogout = async () => {
+        try {
+            await disablePushNotifications();
+        } catch {
+            // Proceed with logout even if unsubscribe fails
+        }
+        logout();
     };
 
     // In-app Back Arrow Click Handler (ChatHeader on mobile)
@@ -398,6 +580,7 @@ function HomePage() {
                     setMessages((prev) =>
                         prev.map((m) => (m._id === msgId ? confirmed : m))
                     );
+                    syncEditedMessageInSearch(confirmed);
                 }
                 toast.success("Message edited");
             } catch (err) {
@@ -424,7 +607,11 @@ function HomePage() {
         setSelectedFiles([]);
         setReplyingToMessage(null);
 
-        // Clear active draft from IndexedDB & memory
+        // Clear pending debounce timer + active draft from IndexedDB & memory
+        if (draftDebounceRef.current) {
+            clearTimeout(draftDebounceRef.current);
+            draftDebounceRef.current = null;
+        }
         if (selectedUser) {
             deleteDraftFromStorage(selectedUser._id);
             setDraftsMap((prev) => {
@@ -484,16 +671,12 @@ function HomePage() {
         // Capture previous lastMessage before optimistic update for clean rollback on error
         const previousLastMessage = users.find((u) => u._id === selectedUser._id)?.lastMessage;
 
-        // Optimistically update last message in sidebar
-        setUsers((prev) => {
-            return prev
-                .map((u) => (u._id === selectedUser._id ? { ...u, lastMessage: optimisticMessage } : u))
-                .sort((a, b) => {
-                    const timeA = a.lastMessage?.createdAt ? new Date(a.lastMessage.createdAt).getTime() : 0;
-                    const timeB = b.lastMessage?.createdAt ? new Date(b.lastMessage.createdAt).getTime() : 0;
-                    return timeB - timeA;
-                });
-        });
+        // Optimistically update last message in sidebar (keeping pinned chats locked at top)
+        setUsers((prev) =>
+            sortContactsByPinAndActivity(
+                prev.map((u) => (u._id === selectedUser._id ? { ...u, lastMessage: optimisticMessage } : u))
+            )
+        );
 
         try {
             let uploadedAttachments = [];
@@ -529,14 +712,21 @@ function HomePage() {
                 const confirmedMsg = response?.data?.data;
 
                 // 5. Swap out optimistic message with the confirmed permanent message
-                setMessages((prev) =>
-                    prev.map((msg) => (msg._id === tempId ? confirmedMsg : msg))
-                );
+                // (If Socket.IO already delivered confirmedMsg first, remove tempId to prevent duplicates)
+                setMessages((prev) => {
+                    if (prev.some((m) => m._id === confirmedMsg._id)) {
+                        return prev.filter((msg) => msg._id !== tempId);
+                    }
+                    return prev.map((msg) => (msg._id === tempId ? confirmedMsg : msg));
+                });
 
                 // Update sidebar with confirmed message
                 setUsers((prev) =>
                     prev.map((u) => (u._id === selectedUser._id ? { ...u, lastMessage: confirmedMsg } : u))
                 );
+
+                // Live-sync confirmed outgoing message into active global search results
+                syncNewMessageInSearch(confirmedMsg);
 
                 // Revoke temporary blob URLs to free browser RAM
                 optimisticAttachments.forEach((att) => {
@@ -626,15 +816,11 @@ function HomePage() {
 
         const previousLastMessage = users.find((u) => u._id === selectedUser._id)?.lastMessage;
 
-        setUsers((prev) => {
-            return prev
-                .map((u) => (u._id === selectedUser._id ? { ...u, lastMessage: optimisticMessage } : u))
-                .sort((a, b) => {
-                    const timeA = a.lastMessage?.createdAt ? new Date(a.lastMessage.createdAt).getTime() : 0;
-                    const timeB = b.lastMessage?.createdAt ? new Date(b.lastMessage.createdAt).getTime() : 0;
-                    return timeB - timeA;
-                });
-        });
+        setUsers((prev) =>
+            sortContactsByPinAndActivity(
+                prev.map((u) => (u._id === selectedUser._id ? { ...u, lastMessage: optimisticMessage } : u))
+            )
+        );
 
         try {
             setIsUploading(true);
@@ -665,9 +851,12 @@ function HomePage() {
             if (response?.status === 200 || response?.status === 201) {
                 const confirmedMsg = response?.data?.data;
 
-                setMessages((prev) =>
-                    prev.map((msg) => (msg._id === tempId ? confirmedMsg : msg))
-                );
+                setMessages((prev) => {
+                    if (prev.some((m) => m._id === confirmedMsg._id)) {
+                        return prev.filter((msg) => msg._id !== tempId);
+                    }
+                    return prev.map((msg) => (msg._id === tempId ? confirmedMsg : msg));
+                });
 
                 setUsers((prev) =>
                     prev.map((u) => (u._id === selectedUser._id ? { ...u, lastMessage: confirmedMsg } : u))
@@ -758,9 +947,70 @@ function HomePage() {
         }
     };
 
+    // Handle Star / Bookmark Message (Feature 17 - Private per user with optimistic UI)
+    const handleToggleStar = async (messageId) => {
+        if (!messageId || !user?._id) return;
+
+        const targetMsg =
+            messages.find((m) => m._id === messageId) ||
+            starredMessages.find((m) => m._id === messageId);
+        const currentlyStarred = Boolean(
+            targetMsg?.starredBy?.some((id) => (id?._id || id)?.toString() === user._id.toString())
+        );
+        const nextStarred = !currentlyStarred;
+        const previousMessages = [...messages];
+
+        // 1. Optimistic update on active chat messages & Vault
+        setMessages((prev) =>
+            prev.map((msg) => {
+                if (msg._id !== messageId) return msg;
+                const prevStars = Array.isArray(msg.starredBy) ? msg.starredBy : [];
+                const updatedStars = nextStarred
+                    ? [...prevStars.filter((id) => (id?._id || id)?.toString() !== user._id.toString()), user._id]
+                    : prevStars.filter((id) => (id?._id || id)?.toString() !== user._id.toString());
+                return { ...msg, starredBy: updatedStars };
+            })
+        );
+
+        syncStarredUpdate({
+            messageId,
+            isStarred: nextStarred,
+            message: targetMsg
+                ? { ...targetMsg, starredBy: nextStarred ? [user._id] : [] }
+                : null,
+        });
+
+        // 2. Persist to backend
+        try {
+            const res = await toggleStarMessageApi(messageId);
+            const serverData = res?.data?.data;
+            if (serverData) {
+                setMessages((prev) =>
+                    prev.map((m) =>
+                        m._id === messageId
+                            ? { ...m, starredBy: serverData.isStarred ? [user._id] : [] }
+                            : m
+                    )
+                );
+                toast.success(serverData.isStarred ? "Message starred" : "Removed from starred");
+            }
+        } catch (err) {
+            console.error("Failed to toggle star:", err);
+            setMessages(previousMessages);
+            syncStarredUpdate({
+                messageId,
+                isStarred: currentlyStarred,
+                message: targetMsg || null,
+            });
+            toast.error(err?.response?.data?.message || "Could not update star");
+        }
+    };
+
     // Handle Delete Message (Phase 12: Dual Deletion Modes)
     const handleDeleteMessage = async (messageId, deleteType) => {
         if (!messageId || !selectedUser) return;
+        syncDeletedMessageInSearch(messageId);
+        syncDeletedStarredMessage(messageId);
 
         const previousMessages = [...messages];
         const targetMsg = messages.find((m) => m._id === messageId);
@@ -827,37 +1077,62 @@ function HomePage() {
         if (!socket) return;
 
         const handleNewMessage = (incomingMessage) => {
-            const isChatOpen = selectedUser && selectedUser._id === incomingMessage.senderId;
+            syncNewMessageInSearch(incomingMessage);
+            const isFromMe = incomingMessage.senderId?.toString() === user?._id?.toString();
+            const contactId = isFromMe ? incomingMessage.receiverId : incomingMessage.senderId;
+            const isChatOpen = selectedUser && selectedUser._id === contactId;
 
             if (isChatOpen) {
-                setMessages((prev) => [...prev, incomingMessage]);
-
-                // Tell server to mark this message as read immediately after receiving it
-                socket.emit("markAsRead", {
-                    conversationId: incomingMessage.conversationId,
-                    senderId: incomingMessage.senderId,
+                setMessages((prev) => {
+                    if (prev.some((m) => m._id === incomingMessage._id)) return prev;
+                    if (incomingMessage.clientTempId && prev.some((m) => m._id === incomingMessage.clientTempId)) {
+                        return prev.map((m) => (m._id === incomingMessage.clientTempId ? incomingMessage : m));
+                    }
+                    return [...prev, incomingMessage];
                 });
+
+                // Tell server to mark incoming message from contact as read immediately
+                if (!isFromMe) {
+                    socket.emit("markAsRead", {
+                        conversationId: incomingMessage.conversationId,
+                        senderId: incomingMessage.senderId,
+                    });
+                }
             }
 
-            // Update lastMessage and unreadCount in sidebar
-            setUsers((prevUsers) => {
-                return prevUsers
-                    .map((u) => {
-                        if (u._id === incomingMessage.senderId) {
+            // Feature 21: Play soft incoming chime when chat isn't actively focused & sender isn't muted
+            if (!isFromMe) {
+                const senderContact = usersRef.current.find((u) => u._id === contactId);
+                const isSenderMuted = senderContact ? isContactMutedActive(senderContact) : false;
+                const isActivelyViewingThisChat =
+                    isChatOpen && document.visibilityState === "visible" && document.hasFocus();
+
+                if (!isSenderMuted && !isActivelyViewingThisChat) {
+                    playIncomingMessageChime();
+                } else if (isActivelyViewingThisChat) {
+                    clearChatNotifications(contactId);
+                }
+            }
+
+            // Update lastMessage and unreadCount in sidebar (keeping pinned chats locked at top)
+            setUsers((prevUsers) =>
+                sortContactsByPinAndActivity(
+                    prevUsers.map((u) => {
+                        if (u._id === contactId) {
                             return {
                                 ...u,
                                 lastMessage: incomingMessage,
-                                unreadCount: isChatOpen ? 0 : (u.unreadCount || 0) + 1,
+                                unreadCount: isFromMe
+                                    ? (u.unreadCount || 0)
+                                    : isChatOpen
+                                        ? 0
+                                        : (u.unreadCount || 0) + 1,
                             };
                         }
                         return u;
                     })
-                    .sort((a, b) => {
-                        const timeA = a.lastMessage?.createdAt ? new Date(a.lastMessage.createdAt).getTime() : 0;
-                        const timeB = b.lastMessage?.createdAt ? new Date(b.lastMessage.createdAt).getTime() : 0;
-                        return timeB - timeA;
-                    });
-            });
+                )
+            );
         };
 
         const handleUserTyping = ({ senderId }) => {
@@ -922,6 +1197,8 @@ function HomePage() {
 
         // Real-time message deletion sync (Phase 12)
         const handleMessageDeleted = ({ messageId, deleteType }) => {
+            syncDeletedMessageInSearch(messageId);
+            syncDeletedStarredMessage(messageId);
             if (deleteType === "everyone") {
                 setMessages((prevMessages) =>
                     prevMessages.map((msg) =>
@@ -952,6 +1229,14 @@ function HomePage() {
 
         // Real-time message edit sync (Phase 13 & 14)
         const handleMessageEdited = ({ messageId, conversationId, message: newText, isEdited, editedAt, linkPreview }) => {
+            syncEditedStarredMessage(messageId, newText, isEdited);
+            syncEditedMessageInSearch({
+                _id: messageId,
+                message: newText,
+                isEdited,
+                editedAt,
+                ...(linkPreview !== undefined ? { linkPreview } : {}),
+            });
             setMessages((prevMessages) =>
                 prevMessages.map((msg) =>
                     msg._id === messageId
@@ -978,6 +1263,71 @@ function HomePage() {
             );
         };
 
+        const handleUserProfileUpdated = (updatedUser) => {
+            if (!updatedUser?._id) return;
+
+            if (updatedUser._id === user?._id) {
+                setUser((prev) => (prev ? { ...prev, ...updatedUser } : updatedUser));
+            }
+
+            setUsers((prevUsers) =>
+                prevUsers.map((u) =>
+                    u._id === updatedUser._id ? { ...u, ...updatedUser } : u
+                )
+            );
+
+            setSelectedUser((prevSelected) =>
+                prevSelected?._id === updatedUser._id ? { ...prevSelected, ...updatedUser } : prevSelected
+            );
+        };
+
+        // Feature 17: Private multi-device star sync (Phone <-> Laptop)
+        const handleMessageStarredUpdated = ({ messageId, isStarred }) => {
+            if (!messageId || !user?._id) return;
+            let matchedMsg = null;
+
+            setMessages((prevMessages) =>
+                prevMessages.map((msg) => {
+                    if (msg._id !== messageId) return msg;
+                    const updated = { ...msg, starredBy: isStarred ? [user._id] : [] };
+                    matchedMsg = updated;
+                    return updated;
+                })
+            );
+
+            syncStarredUpdate({
+                messageId,
+                isStarred,
+                message: matchedMsg,
+            });
+        };
+
+        // Feature 18: Private multi-device pin & mute sync (Phone <-> Laptop)
+        const handleChatPreferencesUpdated = ({ targetUserId, isPinned, pinnedAt, isMuted, mutedUntil }) => {
+            if (!targetUserId) return;
+
+            setUsers((prevUsers) => {
+                const updated = prevUsers.map((u) => {
+                    if (u._id !== targetUserId) return u;
+                    return {
+                        ...u,
+                        ...(isPinned !== undefined ? { isPinned, pinnedAt: pinnedAt ?? null } : {}),
+                        ...(isMuted !== undefined ? { isMuted, mutedUntil: mutedUntil ?? null } : {}),
+                    };
+                });
+                return isPinned !== undefined ? sortContactsByPinAndActivity(updated) : updated;
+            });
+
+            setSelectedUser((prevSelected) => {
+                if (!prevSelected || prevSelected._id !== targetUserId) return prevSelected;
+                return {
+                    ...prevSelected,
+                    ...(isPinned !== undefined ? { isPinned, pinnedAt: pinnedAt ?? null } : {}),
+                    ...(isMuted !== undefined ? { isMuted, mutedUntil: mutedUntil ?? null } : {}),
+                };
+            });
+        };
+
         socket.on("newMessage", handleNewMessage);
         socket.on("userTyping", handleUserTyping);
         socket.on("userStoppedTyping", handleUserStoppedTyping);
@@ -987,6 +1337,9 @@ function HomePage() {
         socket.on("messageReactionUpdated", handleMessageReactionUpdated);
         socket.on("messageDeleted", handleMessageDeleted);
         socket.on("messageEdited", handleMessageEdited);
+        socket.on("user:profile_updated", handleUserProfileUpdated);
+        socket.on("messageStarredUpdated", handleMessageStarredUpdated);
+        socket.on("chatPreferencesUpdated", handleChatPreferencesUpdated);
 
         return () => {
             socket.off("newMessage", handleNewMessage);
@@ -998,8 +1351,11 @@ function HomePage() {
             socket.off("messageReactionUpdated", handleMessageReactionUpdated);
             socket.off("messageDeleted", handleMessageDeleted);
             socket.off("messageEdited", handleMessageEdited);
+            socket.off("user:profile_updated", handleUserProfileUpdated);
+            socket.off("messageStarredUpdated", handleMessageStarredUpdated);
+            socket.off("chatPreferencesUpdated", handleChatPreferencesUpdated);
         };
-    }, [socket, selectedUser, user?._id]);
+    }, [socket, selectedUser, user?._id, syncStarredUpdate]);
 
     // Lock window scrolling on mobile devices so virtual keyboard cannot shift the header off-screen
     useEffect(() => {
@@ -1011,6 +1367,318 @@ function HomePage() {
         window.addEventListener("scroll", handleWindowScroll, { passive: true });
         return () => window.removeEventListener("scroll", handleWindowScroll);
     }, []);
+
+    // Lazy-load backend profile options only when Edit Profile is opened
+    const handleOpenProfileModal = async () => {
+        setIsProfileModalOpen(true);
+        if (profileOptions.statusOptions.length === 0) {
+            try {
+                const response = await getProfileOptionsApi();
+                if (response?.status === 200 && response?.data?.data) {
+                    setProfileOptions(response.data.data);
+                }
+            } catch (error) {
+                console.warn("Could not load profile options:", error);
+            }
+        }
+    };
+
+    // Feature 15: Orchestrate Avatar OCI Upload + Atomic Profile DB Commit + Compensating Rollback
+    const handleUpdateProfile = async ({ fullname, bio, customStatus, selectedFile, removeAvatar }) => {
+        if (isUpdatingProfile) return;
+        setIsUpdatingProfile(true);
+        let uploadedIntentId = null;
+        let uploadedObjectKey = null;
+
+        try {
+            const payload = { fullname, bio, customStatus };
+
+            if (selectedFile) {
+                const { avatar, avatarKey, avatarThumb, avatarThumbKey, uploadIntentId } = await uploadAvatarDirectlyToCloud(selectedFile);
+                uploadedIntentId = uploadIntentId;
+                uploadedObjectKey = avatarKey;
+                payload.avatar = avatar;
+                payload.avatarKey = avatarKey;
+                payload.avatarThumb = avatarThumb;
+                payload.avatarThumbKey = avatarThumbKey;
+                payload.uploadIntentId = uploadIntentId;
+            } else if (removeAvatar) {
+                payload.removeAvatar = true;
+            }
+
+            const res = await updateProfileApi(payload);
+            if (res?.status === 200 && res?.data?.data) {
+                const updatedUser = res.data.data;
+                setUser((prev) => (prev ? { ...prev, ...updatedUser } : updatedUser));
+                toast.success("Profile updated successfully!");
+                setIsProfileModalOpen(false);
+            }
+        } catch (error) {
+            if (uploadedIntentId || uploadedObjectKey) {
+                abortAvatarUploadApi({
+                    uploadIntentId: uploadedIntentId,
+                    objectKey: uploadedObjectKey,
+                }).catch(() => { });
+            }
+            toast.error(error?.response?.data?.message || error?.message || "Failed to update profile");
+        } finally {
+            setIsUpdatingProfile(false);
+        }
+    };
+
+    const handleSelectGlobalSearchResult = (msg, contact) => {
+        if (!contact || !msg?._id) return;
+        handleSelectUser(contact);
+        setPendingJumpMessageId(msg._id);
+    };
+
+    const handleSelectStarredMessage = (msg, contact) => {
+        if (!contact || !msg?._id) return;
+        handleSelectUser(contact);
+        setPendingJumpMessageId(msg._id);
+    };
+
+    // Feature 18: Pin / Unpin Chat (Max 3, Optimistic UI + Rollback)
+    const handleTogglePin = async (targetUserId) => {
+        if (!targetUserId) return;
+        const targetContact = users.find((u) => u._id === targetUserId);
+        const currentlyPinned = Boolean(targetContact?.isPinned);
+        const pinnedCount = users.filter((u) => u.isPinned).length;
+
+        if (!currentlyPinned && pinnedCount >= 3) {
+            toast.error("You can pin up to 3 chats. Unpin one first.");
+            return;
+        }
+
+        const previousUsers = [...users];
+        const previousSelected = selectedUser;
+        const nextPinned = !currentlyPinned;
+        const optimisticPinnedAt = nextPinned ? new Date().toISOString() : null;
+
+        setUsers((prev) =>
+            sortContactsByPinAndActivity(
+                prev.map((u) =>
+                    u._id === targetUserId
+                        ? { ...u, isPinned: nextPinned, pinnedAt: optimisticPinnedAt }
+                        : u
+                )
+            )
+        );
+        if (selectedUser?._id === targetUserId) {
+            setSelectedUser((prev) =>
+                prev ? { ...prev, isPinned: nextPinned, pinnedAt: optimisticPinnedAt } : prev
+            );
+        }
+
+        try {
+            const res = await togglePinChatApi(targetUserId);
+            const serverData = res?.data?.data;
+            if (serverData) {
+                setUsers((prev) =>
+                    sortContactsByPinAndActivity(
+                        prev.map((u) =>
+                            u._id === targetUserId
+                                ? { ...u, isPinned: serverData.isPinned, pinnedAt: serverData.pinnedAt }
+                                : u
+                        )
+                    )
+                );
+                if (selectedUser?._id === targetUserId) {
+                    setSelectedUser((prev) =>
+                        prev ? { ...prev, isPinned: serverData.isPinned, pinnedAt: serverData.pinnedAt } : prev
+                    );
+                }
+                toast.success(serverData.isPinned ? "Chat pinned" : "Chat unpinned");
+            }
+        } catch (err) {
+            setUsers(previousUsers);
+            setSelectedUser(previousSelected);
+            toast.error(err?.response?.data?.message || "Could not update pin");
+        }
+    };
+
+    // Feature 18: Mute / Unmute Chat (Toggle + Timed Duration + Optimistic UI)
+    const handleMuteChat = async (targetUserId, payload = {}) => {
+        if (!targetUserId) return;
+        const previousUsers = [...users];
+        const previousSelected = selectedUser;
+
+        const isExplicitUnmute = payload?.action === "unmute" || payload?.duration === "off";
+        const optimisticMuted = !isExplicitUnmute && (Boolean(payload?.duration) || !users.find((u) => u._id === targetUserId)?.isMuted);
+        let optimisticUntil = null;
+        if (optimisticMuted) {
+            if (payload?.duration === "8h") {
+                optimisticUntil = new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString();
+            } else if (payload?.duration === "1w") {
+                optimisticUntil = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+            } else if (payload?.duration === "custom" && payload?.mutedUntil) {
+                optimisticUntil = payload.mutedUntil;
+            }
+        }
+
+        setUsers((prev) =>
+            prev.map((u) =>
+                u._id === targetUserId
+                    ? { ...u, isMuted: optimisticMuted, mutedUntil: optimisticUntil }
+                    : u
+            )
+        );
+        if (selectedUser?._id === targetUserId) {
+            setSelectedUser((prev) =>
+                prev ? { ...prev, isMuted: optimisticMuted, mutedUntil: optimisticUntil } : prev
+            );
+        }
+
+        try {
+            const res = await toggleMuteChatApi(targetUserId, payload);
+            syncServerClock(res?.headers?.date);
+            const serverData = res?.data?.data;
+            if (serverData) {
+                setUsers((prev) =>
+                    prev.map((u) =>
+                        u._id === targetUserId
+                            ? { ...u, isMuted: serverData.isMuted, mutedUntil: serverData.mutedUntil }
+                            : u
+                    )
+                );
+                if (selectedUser?._id === targetUserId) {
+                    setSelectedUser((prev) =>
+                        prev ? { ...prev, isMuted: serverData.isMuted, mutedUntil: serverData.mutedUntil } : prev
+                    );
+                }
+                toast.success(serverData.isMuted ? "Chat muted" : "Chat unmuted");
+            }
+        } catch (err) {
+            setUsers(previousUsers);
+            setSelectedUser(previousSelected);
+            toast.error(err?.response?.data?.message || "Could not update mute");
+        }
+    };
+
+    const handleUnmuteChat = (targetUserId) => handleMuteChat(targetUserId, { action: "unmute" });
+    const handleQuickToggleMute = (targetUserId) => handleMuteChat(targetUserId, {});
+
+    // Feature 19: Forward message to 1–5 contacts (zero media re-upload)
+    const handleConfirmForward = async (targetUsersIds) => {
+        if (!forwardingMessage?._id || !Array.isArray(targetUsersIds) || targetUsersIds.length === 0 || isForwarding) {
+            return;
+        }
+        setIsForwarding(true);
+        try {
+            const res = await forwardMessageApi(forwardingMessage._id, targetUsersIds);
+            const forwardedList = res?.data?.data?.forwardedMessages || [];
+
+            if (forwardedList.length > 0) {
+                const lastMessageByReceiver = new Map();
+                for (const msg of forwardedList) {
+                    const rId = msg?.receiverId?.toString();
+                    if (rId) lastMessageByReceiver.set(rId, msg);
+                    syncNewMessageInSearch(msg);
+                }
+
+                // Append to active chat if user forwarded into the currently open conversation
+                if (selectedUser?._id && lastMessageByReceiver.has(selectedUser._id.toString())) {
+                    const msgForOpenChat = lastMessageByReceiver.get(selectedUser._id.toString());
+                    setMessages((prev) =>
+                        prev.some((m) => m._id === msgForOpenChat._id) ? prev : [...prev, msgForOpenChat]
+                    );
+                }
+
+                // Update sidebar lastMessage & keep pinned chats locked at top
+                setUsers((prevUsers) =>
+                    sortContactsByPinAndActivity(
+                        prevUsers.map((u) => {
+                            const updatedMsg = lastMessageByReceiver.get(u._id?.toString());
+                            return updatedMsg ? { ...u, lastMessage: updatedMsg } : u;
+                        })
+                    )
+                );
+            }
+
+            toast.success(
+                res?.data?.message ||
+                `Forwarded to ${targetUsersIds.length} ${targetUsersIds.length === 1 ? "chat" : "chats"}`
+            );
+            setForwardingMessage(null);
+        } catch (err) {
+            toast.error(err?.response?.data?.message || "Failed to forward message");
+        } finally {
+            setIsForwarding(false);
+        }
+    };
+
+    // Feature 18: Enterprise 3-layer client expiry (1 batch timer + server clock offset + wakeup events)
+    useEffect(() => {
+        const clearExpiredMutes = () => {
+            const currentMs = getTrueNowMs();
+            setUsers((prevUsers) => {
+                let changed = false;
+                const next = prevUsers.map((u) => {
+                    if (!u?.isMuted || !u?.mutedUntil) return u;
+                    const expiryMs = new Date(u.mutedUntil).getTime();
+                    if (!Number.isNaN(expiryMs) && expiryMs <= currentMs) {
+                        changed = true;
+                        return { ...u, isMuted: false, mutedUntil: null };
+                    }
+                    return u;
+                });
+                return changed ? next : prevUsers;
+            });
+            setSelectedUser((prevSelected) => {
+                if (!prevSelected?.isMuted || !prevSelected?.mutedUntil) return prevSelected;
+                const expiryMs = new Date(prevSelected.mutedUntil).getTime();
+                return !Number.isNaN(expiryMs) && expiryMs <= currentMs
+                    ? { ...prevSelected, isMuted: false, mutedUntil: null }
+                    : prevSelected;
+            });
+        };
+
+        const handleVisibilityChange = () => {
+            if (document.visibilityState === 'visible') {
+                clearExpiredMutes();
+            }
+        };
+
+        window.addEventListener('focus', clearExpiredMutes);
+        document.addEventListener('visibilitychange', handleVisibilityChange);
+        socket?.on('connect', clearExpiredMutes);
+
+        const nowMs = getTrueNowMs();
+        let nearestDelayMs = Infinity;
+        let hasAlreadyExpired = false;
+
+        for (const u of users) {
+            if (!u?.isMuted || !u?.mutedUntil) continue;
+            const expiryMs = new Date(u.mutedUntil).getTime();
+            if (Number.isNaN(expiryMs)) continue;
+
+            const remaining = expiryMs - nowMs;
+            if (remaining <= 0) {
+                hasAlreadyExpired = true;
+            } else if (remaining < nearestDelayMs) {
+                nearestDelayMs = remaining;
+            }
+        }
+
+        let timerId = null;
+        if (hasAlreadyExpired) {
+            clearExpiredMutes();
+        } else if (nearestDelayMs !== Infinity) {
+            // Browser setTimeout max delay is 2^31 - 1 ms (~24.8 days)
+            const MAX_TIMEOUT_MS = 2147483647;
+            timerId = setTimeout(
+                clearExpiredMutes,
+                Math.min(nearestDelayMs + 50, MAX_TIMEOUT_MS)
+            );
+        }
+
+        return () => {
+            if (timerId) clearTimeout(timerId);
+            window.removeEventListener('focus', clearExpiredMutes);
+            document.removeEventListener('visibilitychange', handleVisibilityChange);
+            socket?.off('connect', clearExpiredMutes);
+        };
+    }, [users, socket]);
 
     const filteredUsers = users.filter((u) => u?.fullname?.toLowerCase().includes(searchQuery.toLowerCase()) || u?.username?.toLowerCase().includes(searchQuery.toLowerCase()))
 
@@ -1029,13 +1697,46 @@ function HomePage() {
                     <Sidebar
                         currentUser={user}
                         users={filteredUsers}
+                        allUsers={users}
                         selectedUser={selectedUser}
                         onSelectUser={handleSelectUser}
                         onlineUsers={onlineUsers || []}
                         searchQuery={searchQuery}
                         onSearchChange={(e) => setSearchQuery(e.target.value)}
-                        onLogout={logout}
+                        onSearchKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                                triggerImmediateSearch();
+                            }
+                        }}
+                        onClearSearch={() => setSearchQuery('')}
+                        globalSearchResults={globalSearchResults}
+                        hasMoreMessages={hasMoreMessages}
+                        isSearchingMessages={isSearchingMessages}
+                        isLoadingMoreMessages={isLoadingMoreMessages}
+                        onLoadMoreMessages={loadMoreMessages}
+                        onSelectMessageResult={handleSelectGlobalSearchResult}
+                        onLogout={handleLogout}
+                        onOpenProfile={handleOpenProfileModal}
+                        onViewAvatar={setLightboxAvatarUser}
                         draftsMap={draftsMap}
+                        isPushEnabled={isPushEnabled}
+                        isPushLoading={isPushLoading}
+                        onTogglePush={handleTogglePushNotifications}
+                        isVaultOpen={isVaultOpen}
+                        onToggleVault={() => setIsVaultOpen((prev) => !prev)}
+                        vaultCategory={vaultCategory}
+                        onVaultCategoryChange={setVaultCategory}
+                        starredMessages={starredMessages}
+                        hasMoreStarred={hasMoreStarred}
+                        isLoadingStarred={isLoadingStarred}
+                        isLoadingMoreStarred={isLoadingMoreStarred}
+                        onLoadMoreStarred={loadMoreStarred}
+                        onSelectStarredMessage={handleSelectStarredMessage}
+                        onUnstarMessage={handleToggleStar}
+                        onTogglePin={handleTogglePin}
+                        onOpenMuteModal={setMuteModalContact}
+                        onUnmuteChat={handleUnmuteChat}
+                        onQuickToggleMute={handleQuickToggleMute}
                     />
                 </div>
 
@@ -1049,11 +1750,20 @@ function HomePage() {
                             isOnline={onlineUsers?.includes(selectedUser?._id)}
                             isTyping={isTyping}
                             messages={messages}
+                            isLoadingMessages={isLoadingMessages}
                             messageText={messageInput}
                             onMessageChange={handleMessageInputChange}
                             onSendMessage={handleSendMessage}
                             onSendAudio={handleSendAudio}
                             onToggleReaction={handleToggleReaction}
+                            onToggleStar={handleToggleStar}
+                            onForwardClick={setForwardingMessage}
+                            onTogglePin={handleTogglePin}
+                            onOpenMuteModal={setMuteModalContact}
+                            onUnmuteChat={handleUnmuteChat}
+                            isSharedDrawerOpen={isSharedDrawerOpen}
+                            onOpenSharedDrawer={() => setIsSharedDrawerOpen(true)}
+                            onCloseSharedDrawer={() => setIsSharedDrawerOpen(false)}
                             onDeleteMessage={handleDeleteMessage}
                             onBack={handleBackToSidebar}
                             selectedFiles={selectedFiles}
@@ -1101,6 +1811,10 @@ function HomePage() {
                             editingMessage={editingMessage}
                             onStartEdit={handleStartEdit}
                             onCancelEdit={handleCancelEdit}
+                            onOpenContactProfile={() => setIsContactModalOpen(true)}
+                            statusOptions={profileOptions.statusOptions}
+                            pendingJumpMessageId={pendingJumpMessageId}
+                            onClearPendingJump={() => setPendingJumpMessageId(null)}
                             onCancelUpload={() => {
                                 if (abortUploadRef.current) {
                                     abortUploadRef.current();
@@ -1112,6 +1826,49 @@ function HomePage() {
                     )}
                 </div>
             </div>
+
+            {/* Feature 15: Profile Customization & Contact Info Modals */}
+            <ProfileEditModal
+                isOpen={isProfileModalOpen}
+                onClose={() => setIsProfileModalOpen(false)}
+                currentUser={user}
+                isSaving={isUpdatingProfile}
+                onSaveProfile={handleUpdateProfile}
+                onViewAvatar={setLightboxAvatarUser}
+                statusOptions={profileOptions.statusOptions}
+                maxBioLength={profileOptions.maxBioLength}
+            />
+
+            <ContactProfileModal
+                isOpen={isContactModalOpen}
+                onClose={() => setIsContactModalOpen(false)}
+                contact={selectedUser}
+                isOnline={onlineUsers?.includes(selectedUser?._id)}
+                statusOptions={profileOptions.statusOptions}
+                onViewAvatar={setLightboxAvatarUser}
+                onOpenSharedMedia={() => setIsSharedDrawerOpen(true)}
+            />
+
+            <AvatarLightbox
+                user={lightboxAvatarUser}
+                onClose={() => setLightboxAvatarUser(null)}
+            />
+
+            <MuteDurationModal
+                isOpen={Boolean(muteModalContact)}
+                contact={muteModalContact}
+                onClose={() => setMuteModalContact(null)}
+                onConfirmMute={handleMuteChat}
+            />
+
+            <ForwardMessageModal
+                isOpen={Boolean(forwardingMessage)}
+                message={forwardingMessage}
+                users={users}
+                isForwarding={isForwarding}
+                onClose={() => setForwardingMessage(null)}
+                onConfirmForward={handleConfirmForward}
+            />
         </div>
     );
 }

@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect, useMemo, lazy, Suspense } from 'react';
-import { Check, CheckCheck, FileText, Download, Clock, AlertCircle, X, Smile, Plus, Loader2, Reply, Image as ImageIcon, Mic, Trash2, Ban, Pencil, ExternalLink } from 'lucide-react';
+import { Check, CheckCheck, FileText, Download, Clock, AlertCircle, X, Smile, Plus, Loader2, Reply, Image as ImageIcon, Mic, Trash2, Ban, Pencil, ExternalLink, Star, Forward } from 'lucide-react';
 import VoiceNotePlayer from './VoiceNotePlayer';
+import HighlightText from '../common/HighlightText';
 
 // Lazy-loaded full emoji picker for custom reactions (WhatsApp-style '+' button)
 const EmojiPicker = lazy(() => import('emoji-picker-react'));
@@ -20,10 +21,16 @@ const MessageBubble = ({
   replySnapshot = null,
   isDeletedForEveryone = false,
   isEdited = false,
+  isForwarded = false,
+  isStarred = false,
   linkPreview = null,
   isHighlighted = false,
+  searchQuery = '',
+  isActiveSearchMatch = false,
   currentUserId = null,
   onToggleReaction = () => { },
+  onToggleStar = () => { },
+  onForwardClick = () => { },
   onSelectReply = () => { },
   onDeleteClick = () => { },
   onEditClick = () => { },
@@ -175,12 +182,14 @@ const MessageBubble = ({
 
   const hasReactions = Object.keys(reactionGroups).length > 0;
 
-  // Auto-linkify plain URLs in message text
+  // Auto-linkify plain URLs in message text + highlight active search terms
   const renderMessageContent = (text) => {
     if (!text || typeof text !== 'string') return text;
     const urlRegex = /(https?:\/\/[^\s]+)/gi;
     const parts = text.split(urlRegex);
-    if (parts.length === 1) return text;
+    if (parts.length === 1) {
+      return <HighlightText text={text} query={searchQuery} isActiveMatch={isActiveSearchMatch} />;
+    }
 
     return parts.map((part, idx) => {
       if (part.match(urlRegex)) {
@@ -196,11 +205,18 @@ const MessageBubble = ({
               : 'text-indigo-600 dark:text-indigo-400 hover:text-indigo-700 dark:hover:text-indigo-300 font-medium'
               }`}
           >
-            {part}
+            <HighlightText text={part} query={searchQuery} isActiveMatch={isActiveSearchMatch} />
           </a>
         );
       }
-      return part;
+      return (
+        <HighlightText
+          key={idx}
+          text={part}
+          query={searchQuery}
+          isActiveMatch={isActiveSearchMatch}
+        />
+      );
     });
   };
 
@@ -260,6 +276,16 @@ const MessageBubble = ({
             >
               <Reply size={15} />
             </button>
+            {status !== 'failed' && (
+              <button
+                type="button"
+                onClick={onForwardClick}
+                className="p-1.5 rounded-full text-slate-400 hover:text-indigo-500 dark:hover:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 transition-all cursor-pointer shadow-xs active:scale-90"
+                title="Forward message"
+              >
+                <Forward size={15} />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setShowReactionDock((prev) => !prev)}
@@ -268,6 +294,19 @@ const MessageBubble = ({
             >
               <Smile size={15} />
             </button>
+            {status !== 'failed' && (
+              <button
+                type="button"
+                onClick={onToggleStar}
+                className={`p-1.5 rounded-full transition-all cursor-pointer shadow-xs active:scale-90 ${isStarred
+                  ? 'text-amber-500 hover:text-amber-600 bg-amber-50 dark:bg-amber-500/15'
+                  : 'text-slate-400 hover:text-amber-500 dark:hover:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-500/10'
+                  }`}
+                title={isStarred ? 'Unstar message' : 'Star message'}
+              >
+                <Star size={15} className={isStarred ? 'fill-amber-400 text-amber-500' : ''} />
+              </button>
+            )}
             {canEdit && (
               <button
                 type="button"
@@ -350,6 +389,41 @@ const MessageBubble = ({
             >
               <Reply size={14} />
             </button>
+
+            {/* Mobile quick forward button */}
+            {status !== 'sending' && status !== 'failed' && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setShowReactionDock(false);
+                  onForwardClick();
+                }}
+                className="md:hidden w-7 h-7 flex items-center justify-center rounded-full text-slate-500 hover:text-indigo-500 dark:text-slate-400 dark:hover:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 transition-all cursor-pointer hover:scale-115 active:scale-95 shrink-0"
+                title="Forward message"
+              >
+                <Forward size={14} />
+              </button>
+            )}
+
+            {/* Mobile quick star button */}
+            {status !== 'sending' && status !== 'failed' && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setShowReactionDock(false);
+                  onToggleStar();
+                }}
+                className={`md:hidden w-7 h-7 flex items-center justify-center rounded-full transition-all cursor-pointer hover:scale-115 active:scale-95 shrink-0 ${isStarred
+                  ? 'text-amber-500 bg-amber-50 dark:bg-amber-500/15'
+                  : 'text-slate-500 hover:text-amber-500 dark:text-slate-400 dark:hover:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-500/10'
+                  }`}
+                title={isStarred ? 'Unstar message' : 'Star message'}
+              >
+                <Star size={14} className={isStarred ? 'fill-amber-400 text-amber-500' : ''} />
+              </button>
+            )}
 
             {/* Mobile quick edit button */}
             {canEdit && (
@@ -443,8 +517,19 @@ const MessageBubble = ({
                     ? 'px-1.5 py-2.5'
                     : 'px-4 py-2.5'}`}
         >
+          {/* Forwarded Badge (Feature 19) */}
+          {isForwarded && (
+            <div
+              className={`flex items-center gap-1 text-[10px] italic font-medium mb-1 select-none ${imageAttachments.length > 0 ? 'px-1.5 pt-0.5' : ''
+                } ${isOutgoing ? 'text-indigo-200/90' : 'text-slate-400 dark:text-slate-400'}`}
+            >
+              <Forward size={11} className="shrink-0" />
+              <span>Forwarded</span>
+            </div>
+          )}
+
           {/* Quoted Message Snapshot Card (Phase 11) */}
-          {replySnapshot && (
+          {replySnapshot && (replySnapshot.senderId || replySnapshot.message || replySnapshot.fileUrl || replySnapshot.fileName) && (
             <div
               onClick={() => replyTo && onJumpToMessage(replyTo)}
               className={`mb-1.5 px-3 py-1.5 rounded-lg text-xs cursor-pointer select-none transition-all flex items-center justify-between gap-2.5 border-l-[3.5px] ${isOutgoing
@@ -707,7 +792,7 @@ const MessageBubble = ({
                 {/* Title */}
                 {linkPreview.title && (
                   <h4 className="font-bold text-xs leading-snug line-clamp-2 mb-1">
-                    {linkPreview.title}
+                    <HighlightText text={linkPreview.title} query={searchQuery} isActiveMatch={isActiveSearchMatch} />
                   </h4>
                 )}
 
@@ -741,6 +826,13 @@ const MessageBubble = ({
               : 'mt-1'
               } ${isOutgoing ? 'text-indigo-200/80' : 'text-slate-400 dark:text-slate-400'}`}
           >
+            {isStarred && (
+              <Star
+                size={10}
+                className={`shrink-0 ${isOutgoing ? 'fill-amber-300 text-amber-300' : 'fill-amber-400 text-amber-500'}`}
+                title="Starred message"
+              />
+            )}
             {isEdited && (
               <span className="italic opacity-75 text-[9.5px] font-normal mr-0.5 select-none">
                 edited

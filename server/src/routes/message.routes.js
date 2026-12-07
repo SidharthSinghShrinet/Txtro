@@ -1,5 +1,5 @@
 import Router from "express";
-import { abortUpload, getMessage, getUploadUrl, sendMessage, toggleReaction, deleteForMe, deleteForEveryone, editMessage, getLinkPreview } from "../controllers/message.controller.js";
+import { abortUpload, getMessage, getUploadUrl, sendMessage, toggleReaction, deleteForMe, deleteForEveryone, editMessage, getLinkPreview, getSearchMessages, toggleStarMessage, getStarredMessages, forwardMessage, getSharedMedia } from "../controllers/message.controller.js";
 import authenticate from "../middlewares/auth.middleware.js";
 const router = Router();
 
@@ -44,6 +44,32 @@ router.post("/send/:id", authenticate, sendMessage);
 //& @route   GET /api/v1/messages/link-preview
 //& @access  Private
 router.get("/link-preview", authenticate, getLinkPreview);
+
+
+//& @desc    Global search across all user's conversations
+//& @route   GET /api/v1/messages/search?q=keyword
+//& @access  Private
+router.get("/search", authenticate, getSearchMessages)
+
+//& @desc    Toggle star/bookmark on a message (private per user)
+//& @route   POST /api/v1/messages/star/:messageId
+//& @access  Private
+router.post("/star/:messageId", authenticate, toggleStarMessage);
+
+//& @desc    Get all starred messages for logged-in user (filterable + cursor paginated)
+//& @route   GET /api/v1/messages/starred?category=all&before=ISO&beforeId=ObjectId&limit=20
+//& @access  Private
+router.get("/starred", authenticate, getStarredMessages);
+
+//& @desc    Forward a message to 1–5 contacts (zero media re-upload)
+//& @route   POST /api/v1/messages/forward
+//& @access  Private
+router.post("/forward", authenticate, forwardMessage);
+
+//& @desc    Get shared Media, Audio, Docs, or Links for a conversation
+//& @route   GET /api/v1/messages/shared/:contactId?tab=media&before=ISO&beforeId=ObjectId&limit=20
+//& @access  Private
+router.get("/shared/:contactId", authenticate, getSharedMedia);
 
 //& @desc    Getting messages between two users
 //& @route   GET /api/v1/messages/:id

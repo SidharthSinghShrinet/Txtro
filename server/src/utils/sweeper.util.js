@@ -1,6 +1,7 @@
 import cron from "node-cron";
 import uploadIntentModel from "../models/uploadIntent.model.js";
 import { deleteObjectsFromOCI } from "./ociStorage.util.js";
+import userModel from "../models/user.model.js";
 
 
 export const initSweeperJob = async () => {
@@ -16,18 +17,24 @@ export const initSweeperJob = async () => {
             })
             if (abandonedIntents.length === 0) {
                 console.log("🧹 [Sweeper] No abandoned uploads found.");
-                return;
-            }
-            let totalDeletedFiles = 0;
-            for (const intent of abandonedIntents) {
-                if (intent.keys && intent.keys.length > 0) {
-                    await deleteObjectsFromOCI(intent.keys);
-                    totalDeletedFiles += intent.keys.length;
+            } else {
+                let totalDeletedFiles = 0;
+                for (const intent of abandonedIntents) {
+                    if (intent.keys && intent.keys.length > 0) {
+                        await deleteObjectsFromOCI(intent.keys);
+                        totalDeletedFiles += intent.keys.length;
+                    }
+                    intent.status = "aborted";
+                    await intent.save();
                 }
-                intent.status = "aborted";
-                await intent.save();
+                console.log(`🧹 [Sweeper] Successfully cleaned ${totalDeletedFiles} files across ${abandonedIntents.length} abandoned intents.`);
             }
-            console.log(`🧹 [Sweeper] Successfully cleaned ${totalDeletedFiles} files across ${abandonedIntents.length} abandoned intents.`);
+            //! Cleanup of Expired Muted Chats
+            const now = new Date();
+            await userModel.updateMany(
+                { "mutedChats.mutedUntil": { $ne: null, $lte: now } },
+                { $pull: { mutedChats: { mutedUntil: { $ne: null, $lte: now } } } }
+            )
         } catch (error) {
             console.error("❌ [Sweeper] Error during cleanup job:", error);
         }
