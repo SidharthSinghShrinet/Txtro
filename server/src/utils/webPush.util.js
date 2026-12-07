@@ -110,7 +110,7 @@ export const sendPushToUser = async ({ receiverId, sender, message }) => {
             title,
             body,
             icon: sender.avatarThumb || sender.avatar || "/android-chrome-192x192.png",
-            badge: "/android-chrome-192x192.png",
+            badge: "/badge-96x96.png",
             tag: `chat-${sender._id.toString()}`, // Replaces/groups alerts from the same sender
             data: {
                 senderId: sender._id.toString(),

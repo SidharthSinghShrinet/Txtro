@@ -16,7 +16,7 @@ self.addEventListener("push", (event) => {
         title: "New Message",
         body: "You have a new message on Txtro",
         icon: "/android-chrome-192x192.png",
-        badge: "/android-chrome-192x192.png",
+        badge: "/badge-96x96.png",
         tag: "txtro-message",
         data: { url: "/" },
     };
