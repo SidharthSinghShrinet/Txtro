@@ -1,7 +1,7 @@
 const error = (err, req, res, next) => {
   //& -----Validation Error----------------------------------------------------------------------
   if (err.name === "ValidationError") {
-    err.status = 400;
+    err.statusCode = 400;
     err.message = Object.values(err.errors)
       .map((err) => err.message)
       .join(", ");
@@ -9,8 +9,9 @@ const error = (err, req, res, next) => {
 
   //& -----Duplicate Key Error----------------------------------------------------------------------
   if (err.code === 11000) {
-    err.status = 409;
-    let field = Object.entries(err.errorResponse.keyValue);
+    err.statusCode = 409;
+    const keyObj = err.keyValue || err.errorResponse?.keyValue || {};
+    const field = Object.keys(keyObj).join(", ") || "value";
     err.message = `Provided ${field} is already in use`;
   }
 

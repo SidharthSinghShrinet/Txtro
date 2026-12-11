@@ -45,6 +45,10 @@ const Sidebar = ({
   isPushEnabled = false,
   isPushLoading = false,
   onTogglePush = () => { },
+  hasMoreUsers = false,
+  isLoadingMoreUsers = false,
+  onLoadMoreUsers = () => { },
+  isSearchingContacts = false,
 }) => {
   const { theme, toggleTheme } = useTheme();
   const [openMenuUserId, setOpenMenuUserId] = useState(null);
@@ -244,8 +248,21 @@ const Sidebar = ({
           <div className="flex-1 overflow-y-auto p-2 space-y-1">
             {users.length === 0 ? (
               <div className="p-8 text-center text-slate-400 dark:text-slate-500 flex flex-col items-center gap-2">
-                <MessageSquare size={24} className="opacity-40" />
-                <p className="text-xs">No contacts available</p>
+                {isSearchingContacts ? (
+                  <>
+                    <Loader2 size={22} className="animate-spin text-indigo-500" />
+                    <p className="text-xs">Searching contacts...</p>
+                  </>
+                ) : (
+                  <>
+                    <MessageSquare size={24} className="opacity-40" />
+                    <p className="text-xs">
+                      {searchQuery.trim()
+                        ? 'No matching contacts found'
+                        : 'No chats yet — search a name or @username above to start messaging'}
+                    </p>
+                  </>
+                )}
               </div>
             ) : (
               users.map((contact) => {
@@ -524,6 +541,26 @@ const Sidebar = ({
                   </div>
                 );
               })
+            )}
+
+            {!searchQuery.trim() && hasMoreUsers && (
+              <div className="pt-1 pb-2 flex justify-center">
+                <button
+                  type="button"
+                  onClick={onLoadMoreUsers}
+                  disabled={isLoadingMoreUsers}
+                  className="px-3.5 py-1.5 rounded-xl text-xs font-medium text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-500/10 hover:bg-indigo-100 dark:hover:bg-indigo-500/20 border border-indigo-200/70 dark:border-indigo-500/20 transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
+                >
+                  {isLoadingMoreUsers ? (
+                    <>
+                      <Loader2 size={13} className="animate-spin" />
+                      <span>Loading chats...</span>
+                    </>
+                  ) : (
+                    <span>Load more chats</span>
+                  )}
+                </button>
+              </div>
             )}
 
             {/* Feature 16: Global Message Search Results */}

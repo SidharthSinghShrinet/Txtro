@@ -25,6 +25,15 @@ export const getAllUsersWithMetadataApi = (page = 1, limit = 20) => {
     return apiInstance.get(`/users/all/metadata?page=${page}&limit=${limit}`)
 }
 
+export const searchUsersApi = (query, limit = 20, signal) => {
+    const params = new URLSearchParams({ q: query, limit: String(limit) });
+    return apiInstance.get(`/users/search?${params.toString()}`, { signal });
+}
+
+export const getContactByIdApi = (targetUserId) => {
+    return apiInstance.get(`/users/contact/${targetUserId}`);
+}
+
 export const getMessagesApi = (userId) => {
     return apiInstance.get(`/messages/${userId}`);
 }
@@ -99,8 +108,8 @@ export const getStarredMessagesApi = (category = "all", options = {}, signal) =>
     return apiInstance.get(`/messages/starred?${params.toString()}`, { signal });
 }
 
-export const togglePinChatApi = (targetUserId) => {
-    return apiInstance.post(`/users/pin/${targetUserId}`);
+export const togglePinChatApi = (targetUserId, payload = {}) => {
+    return apiInstance.post(`/users/pin/${targetUserId}`, payload);
 }
 
 export const toggleMuteChatApi = (targetUserId, payload = {}) => {

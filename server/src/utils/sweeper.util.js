@@ -1,7 +1,7 @@
 import cron from "node-cron";
 import uploadIntentModel from "../models/uploadIntent.model.js";
 import { deleteObjectsFromOCI } from "./ociStorage.util.js";
-import userModel from "../models/user.model.js";
+import userChatPreferenceModel from "../models/userChatPreference.model.js";
 
 
 export const initSweeperJob = async () => {
@@ -29,12 +29,18 @@ export const initSweeperJob = async () => {
                 }
                 console.log(`🧹 [Sweeper] Successfully cleaned ${totalDeletedFiles} files across ${abandonedIntents.length} abandoned intents.`);
             }
-            //! Cleanup of Expired Muted Chats
+            //! Cleanup of Expired Muted Chats (reset mute fields only — keep isPinned & future prefs intact)
             const now = new Date();
-            await userModel.updateMany(
-                { "mutedChats.mutedUntil": { $ne: null, $lte: now } },
-                { $pull: { mutedChats: { mutedUntil: { $ne: null, $lte: now } } } }
-            )
+            await userChatPreferenceModel.updateMany(
+                { isMuted: true, mutedUntil: { $ne: null, $lte: now } },
+                {
+                    $set: {
+                        isMuted: false,
+                        mutedUntil: null,
+                        mutedAt: null
+                    }
+                }
+            );
         } catch (error) {
             console.error("❌ [Sweeper] Error during cleanup job:", error);
         }

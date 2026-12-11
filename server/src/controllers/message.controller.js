@@ -3,7 +3,7 @@ import messageModel from "../models/message.model.js";
 import conversationModel from "../models/conversation.model.js";
 import ErrorHandler from "../utils/ErrorHandler.util.js";
 import ApiResponse from "../utils/ApiResponse.util.js";
-import { getReceiverSocketIds, io } from "../socket/socket.js";
+import { getReceiverSocketIds, io, linkConversationPresence } from "../socket/socket.js";
 import { deleteObjectsFromOCI, generatePreSignedUploadUrl } from "../utils/ociStorage.util.js";
 import uploadIntentModel from "../models/uploadIntent.model.js";
 import { extractLinkPreview } from "../utils/linkPreview.js";
@@ -183,6 +183,8 @@ const sendMessage = expressAsyncHandler(async (req, res, next) => {
     await conversationModel.findByIdAndUpdate(conversation._id, {
         lastMessage: newMessage._id
     })
+
+    linkConversationPresence(senderId, receiverId);
 
     receiverSocketIds.forEach((socketId) => {
         io.to(socketId).emit("newMessage", newMessage);
@@ -836,6 +838,8 @@ const forwardMessage = expressAsyncHandler(async (req, res) => {
             await conversationModel.findByIdAndUpdate(conversation._id, {
                 lastMessage: createdMsg._id
             });
+
+            linkConversationPresence(senderId, receiverId);
 
             receiverSocketIds.forEach((sId) => {
                 io.to(sId).emit("newMessage", createdMsg);

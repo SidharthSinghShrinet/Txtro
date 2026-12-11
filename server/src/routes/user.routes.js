@@ -15,6 +15,8 @@ import {
   getVapidPublicKey,
   subscribePush,
   unsubscribePush,
+  searchUsers,
+  getContactById,
 } from "../controllers/user.controller.js";
 import authenticate from "../middlewares/auth.middleware.js";
 const router = Router();
@@ -34,5 +36,7 @@ router.post("/mute/:targetUserId", authenticate, toggleMuteChat);
 router.get("/push/vapid-public-key", authenticate, getVapidPublicKey);
 router.post("/push/subscribe", authenticate, subscribePush);
 router.post("/push/unsubscribe", authenticate, unsubscribePush);
+router.get("/search", authenticate, searchUsers)
+router.get("/contact/:targetUserId", authenticate, getContactById)
 
 export default router;

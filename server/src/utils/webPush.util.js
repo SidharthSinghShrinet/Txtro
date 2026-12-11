@@ -2,6 +2,7 @@ import * as webpush from "web-push";
 import { isUserFocusedOnApp } from "../socket/socket.js";
 import userModel from "../models/user.model.js";
 import messageModel from "../models/message.model.js";
+import userChatPreferenceModel, { isPreferenceMutedActive } from "../models/userChatPreference.model.js";
 
 const MAX_STACKED_MESSAGES = 4;
 
@@ -22,15 +23,6 @@ const ensureVapidConfigured = () => {
     vapidConfigured = true;
     return true;
 }
-
-const isSenderMutedByReceiver = (mutedChats = [], senderId) => {
-    const now = new Date();
-    return mutedChats.some(
-        (entry) =>
-            entry.userId?.toString() === senderId?.toString() &&
-            (entry.mutedUntil === null || new Date(entry.mutedUntil) > now)
-    );
-};
 
 const buildNotificationBody = (message, maxLength = 120) => {
     const text = message?.message?.trim();
@@ -60,15 +52,20 @@ export const sendPushToUser = async ({ receiverId, sender, message }) => {
         if (isUserFocusedOnApp(receiverId)) return;
 
         // 2. Load User B's saved browser subscriptions + mute preferences in 1 query
-        const receiver = await userModel
-            .findById(receiverId)
-            .select("pushSubscriptions mutedChats")
-            .lean();
+        const [receiver, senderpref] = await Promise.all([
+            userModel
+                .findById(receiverId)
+                .select("pushSubscriptions")
+                .lean(),
+            userChatPreferenceModel
+                .findOne({ userId: receiverId, targetId: sender._id })
+                .select("isMuted mutedUntil")
+                .lean()
+        ]);
 
-        if (!receiver?.pushSubscriptions?.length) return;
+        if (!receiver || !receiver?.pushSubscriptions || receiver.pushSubscriptions.length === 0) return;
 
-        // 3. Mute check (Feature 18 integration): silent if User B muted User A
-        if (isSenderMutedByReceiver(receiver.mutedChats, sender._id)) return;
+        if (isPreferenceMutedActive(senderpref)) return;
 
         // 4. Build WhatsApp-style stacked notification from all unread messages by this sender
         const unreadFilter = {

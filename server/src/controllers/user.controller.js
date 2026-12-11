@@ -10,6 +10,9 @@ import { deleteObjectsFromOCI, generatePreSignedUploadUrl } from "../utils/ociSt
 import uploadIntentModel from "../models/uploadIntent.model.js";
 import { MAX_BIO_LENGTH, USER_STATUS_OPTIONS, VALID_USER_STATUSES } from "../constants/userStatus.js";
 import mongoose from "mongoose";
+import userChatPreferenceModel, { isPreferenceMutedActive } from "../models/userChatPreference.model.js";
+import { upsertPreferenceSafe } from "../utils/pinMuteChat.util.js";
+import { enrichUsersWithMetadata, escapeRegex, sortPartnerIdsByPinAndActivity, USER_CARD_SELECT } from "../utils/userMetadata.util.js";
 
 
 //& @desc    Register a new user
@@ -107,34 +110,21 @@ const getAllUsers = expressAsyncHandler(async (req, res) => {
   new ApiResponse(200, true, "Users list fetched successfully", users).send(res);
 })
 
-//& @desc   Get Paginated Users (Excluding Logged In User, But you will get metadata such as Last Message & Unread Count) -> Sidebar API
+//& @desc   Get Paginated Chatted & Pinned Contacts (Conversation-First) -> Sidebar API
 //& @route  GET /api/v1/users/all/metadata?page=1&limit=20
-//& @access  Private
-const getAllUsersWithMetadata = expressAsyncHandler(async (req, res, next) => {
-  //^ 1. Get LoggedIn user id from authenticate middleware
-  const loggedInUserId = req?.user?._id;
+//& @access Private
+const getAllUsersWithMetadata = expressAsyncHandler(async (req, res) => {
+  const loggedInUserId = req.user._id;
   if (!loggedInUserId) {
     throw new ErrorHandler(401, "Unauthorized, Please Login!");
   }
-  //^ 2. Read Pagination from Query Params
+
   const page = Math.max(1, parseInt(req.query.page) || 1);
-  const limit = Math.max(1, parseInt(req.query.limit) || 20);
+  const limit = Math.min(50, Math.max(1, parseInt(req.query.limit) || 20));
   const skip = (page - 1) * limit;
 
-  //^ 3. PARALLEL EXECUTION: Fire all 4 queries simultaneously
-  const [users, totalUsers, conversations, unreadAggregations, loggedInUserPrefs] = await Promise.all([
-    //! Q1. Fetch only 20 users for this page (.lean() strips mongoose bloat for speed)
-    userModel
-      .find({ _id: { $ne: loggedInUserId } })
-      .select("username fullname isOnline lastSeen avatar avatarThumb bio customStatus")
-      .skip(skip)
-      .limit(limit)
-      .lean(),
-
-    //! Q2. Get total user count to compute totalPages
-    userModel.countDocuments({ _id: { $ne: loggedInUserId } }),
-
-    //! Q3. Get all active conversations of the logged-in user (excluding the group conversations)
+  // 1. Fetch logged-in user's conversations + pin/mute preferences in parallel
+  const [conversations, prefs] = await Promise.all([
     conversationModel
       .find({ participants: loggedInUserId })
       .populate({
@@ -143,92 +133,73 @@ const getAllUsersWithMetadata = expressAsyncHandler(async (req, res, next) => {
       })
       .select("participants lastMessage updatedAt")
       .lean(),
-
-    //! Q4. Count All unread messages grouped by conversation in a single pass
-    messageModel.aggregate([
-      {
-        $match: {
-          receiverId: loggedInUserId,
-          status: { $ne: "read" }
-        }
-      },
-      {
-        $group: {
-          _id: "$conversationId",
-          unreadCount: { $sum: 1 }
-        }
-      }
-    ]),
-
-    //! Q5. Fetch logged-in user's private pin & mute preferences
-    userModel
-      .findById(loggedInUserId)
-      .select("pinnedChats mutedChats")
+    userChatPreferenceModel
+      .find({
+        userId: loggedInUserId,
+        $or: [{ isPinned: true }, { isMuted: true }]
+      })
+      .select("targetId isPinned pinnedAt isMuted mutedUntil")
       .lean()
   ]);
-  //3. In-Memory O(1) Hash Map 
-  // Instead of running slow nested loops, we map conversations by the other person's ID
-  const conversationMap = new Map();
+
+  // 2. Map & sort ONLY chatted + pinned partner IDs
+  const convByPartner = new Map();
   for (const conv of conversations) {
-    const otherParticipantId = conv.participants.find((id) => id.toString() !== loggedInUserId?.toString());
-    if (otherParticipantId) {
-      conversationMap.set(otherParticipantId.toString(), conv);
+    const partnerId = conv.participants.find(
+      (id) => id.toString() !== loggedInUserId.toString()
+    );
+    if (partnerId) convByPartner.set(partnerId.toString(), conv);
+  }
+
+  const pinnedByPartner = new Map();
+  for (const pref of prefs) {
+    if (pref.isPinned && pref.targetId) {
+      pinnedByPartner.set(pref.targetId.toString(), pref);
     }
   }
 
-  // Map unread counts by conversationId for instant 0(1) Lookup
-  const unreadCountMap = new Map(unreadAggregations.map((item) => [item._id.toString(), item.unreadCount]))
+  const uniquePartnerIds = Array.from(
+    new Set([...pinnedByPartner.keys(), ...convByPartner.keys()])
+  ).filter((id) => id !== loggedInUserId.toString());
 
-  // Mapping Pinned Chats
-  const pinnedMap = new Map(
-    (loggedInUserPrefs?.pinnedChats || []).map((item) => [item.userId.toString(), item])
-  )
+  const sortedIds = sortPartnerIdsByPinAndActivity(
+    uniquePartnerIds,
+    convByPartner,
+    pinnedByPartner
+  );
 
-  // Mapping Muted Chats
-  const mutedMap = new Map();
-  const now = new Date();
-  for (const item of loggedInUserPrefs?.mutedChats || []) {
-    if (item.mutedUntil === null || new Date(item.mutedUntil) > now) {
-      mutedMap.set(item.userId.toString(), item);
-    }
-  }
+  // 3. Paginate and fetch user profiles for this page
+  const totalUsers = sortedIds.length;
+  const pageIds = sortedIds.slice(skip, skip + limit);
 
-  //4. Merge Metadata into each user
-  const userwithMetadata = users.map((user) => {
-    const conv = conversationMap.get(user._id.toString());
-    const unreadCount = conv ? (unreadCountMap.get(conv._id.toString()) || 0) : 0;
-    const pinEntry = pinnedMap.get(user._id.toString());
-    const muteEntry = mutedMap.get(user._id.toString());
-    return {
-      ...user,
-      lastMessage: conv?.lastMessage || null,
-      unreadCount: unreadCount,
-      isPinned: Boolean(pinEntry),
-      pinnedAt: pinEntry?.pinnedAt || null,
-      isMuted: Boolean(muteEntry),
-      mutedUntil: muteEntry?.mutedUntil ?? null
-    }
-  });
+  const pageUserDocs =
+    pageIds.length > 0
+      ? await userModel
+        .find({ _id: { $in: pageIds } })
+        .select(USER_CARD_SELECT)
+        .lean()
+      : [];
 
-  userwithMetadata.sort((a, b) => {
-    if (a.isPinned !== b.isPinned) {
-      return a.isPinned ? -1 : 1;
-    }
-    const timeA = a.lastMessage?.createdAt ? new Date(a.lastMessage.createdAt).getTime() : 0;
-    const timeB = b.lastMessage?.createdAt ? new Date(b.lastMessage.createdAt).getTime() : 0;
-    return timeB - timeA;
-  })
+  // Preserve sorted order ($in does not guarantee array order)
+  const docMap = new Map(pageUserDocs.map((u) => [u._id.toString(), u]));
+  const orderedUsers = pageIds.map((id) => docMap.get(id)).filter(Boolean);
+
+  const enrichedUsers = await enrichUsersWithMetadata(
+    loggedInUserId,
+    orderedUsers,
+    conversations,
+    prefs
+  );
 
   const totalPages = Math.ceil(totalUsers / limit);
-  new ApiResponse(200, true, "Users list fetched successfully", userwithMetadata, {
+  new ApiResponse(200, true, "Users list fetched successfully", enrichedUsers, {
     page,
     limit,
     totalPages,
     totalUsers,
-    hasMore: page < totalPages
+    hasMore: page < totalPages,
   }).send(res);
-});
-
+})
 
 //& @desc    Generate pre-signed URL for direct-to-OCI avatar upload
 //& @route   POST /api/v1/users/avatar-presigned-url
@@ -449,64 +420,57 @@ const getProfileOptions = expressAsyncHandler(async (req, res) => {
 const togglePinChat = expressAsyncHandler(async (req, res) => {
   const loggedInUserId = req.user._id;
   const { targetUserId } = req.params;
+  const { action } = req.body || {};  // optional: "pin" | "unpin"
+
   if (!mongoose.Types.ObjectId.isValid(targetUserId)) {
     throw new ErrorHandler(400, "Invalid User ID");
   }
+
   if (targetUserId === loggedInUserId.toString()) {
     throw new ErrorHandler(400, "You cannot pin yourself");
   }
+
+  if (action !== undefined && action !== "pin" && action !== "unpin") {
+    throw new ErrorHandler(400, "Invalid pin action");
+  }
+
   const targetExists = await userModel.exists({ _id: targetUserId });
   if (!targetExists) {
     throw new ErrorHandler(404, "Contact not found");
-  };
+  }
+
   const targetObjectId = new mongoose.Types.ObjectId(targetUserId);
-
-  // 1. Atomically try to UNPIN if currently pinned
-  const unpinnedDoc = await userModel.findOneAndUpdate(
-    {
-      _id: loggedInUserId,
-      "pinnedChats.userId": targetObjectId
-    },
-    {
-      $pull: { pinnedChats: { userId: targetObjectId } }
-    },
-    { new: true, select: "pinnedChats" }
-  )
-
   let isPinned = false;
   let pinnedAt = null;
-  // 2. If not pinned, atomically try to PIN (only if not already present AND length < 3)
-  if (!unpinnedDoc) {
+  if (action === "unpin") {
+    await userChatPreferenceModel.findOneAndUpdate(
+      { userId: loggedInUserId, targetId: targetObjectId },
+      { $set: { isPinned: false, pinnedAt: null } }
+    )
+  } else if (action === "pin") {
     pinnedAt = new Date();
-    const pinnedDoc = await userModel.findOneAndUpdate(
-      {
-        _id: loggedInUserId,
-        "pinnedChats.userId": { $ne: targetObjectId },
-        "pinnedChats.2": { $exists: false }  // On each request, it will check whether index 2 have some document or not. If not, then insert it.
-      },
-      {
-        $push: { pinnedChats: { userId: targetObjectId, pinnedAt } }
-      },
-      { new: true, select: "pinnedChats" }
+    await upsertPreferenceSafe(loggedInUserId, targetObjectId, {
+      isPinned: true,
+      pinnedAt
+    })
+    isPinned = true;
+  } else {
+    // Fallback toggle (if no action sent): atomic unpin, otherwise atomic pin upsert
+    const unpinnedPref = await userChatPreferenceModel.findOneAndUpdate(
+      { userId: loggedInUserId, targetId: targetObjectId, isPinned: true },
+      { $set: { isPinned: false, pinnedAt: null } },
+      { new: true }
     );
-
-    if (!pinnedDoc) {
-      // Either max 3 reached, or a concurrent request just pinned it
-      const latestUser = await userModel
-        .findById(loggedInUserId)
-        .select("pinnedChats")
-        .lean();
-      const nowPinned = latestUser?.pinnedChats?.find((item) => item.userId.toString() === targetUserId);
-      if (nowPinned) {
-        isPinned = true;
-        pinnedAt = nowPinned.pinnedAt;
-      } else {
-        throw new ErrorHandler(400, "You can pin up to 3 chats. Unpin one first.");
-      }
-    } else {
-      isPinned = true;
+    if (!unpinnedPref) {
+      pinnedAt = new Date();
+      await upsertPreferenceSafe(loggedInUserId, targetObjectId, {
+        isPinned: true,
+        pinnedAt,
+      })
+      isPinned: true;
     }
   }
+
 
   // Private Multi-Device Sync (Phone <-> Laptop)
   const mySocketIds = getReceiverSocketIds(loggedInUserId);
@@ -523,8 +487,7 @@ const togglePinChat = expressAsyncHandler(async (req, res) => {
     isPinned,
     pinnedAt,
   }).send(res);
-});
-
+})
 
 //& @desc    Mute or unmute notifications for a contact (atomic & concurrency-safe)
 //& @route   POST /api/v1/users/mute/:targetUserId
@@ -535,116 +498,83 @@ const toggleMuteChat = expressAsyncHandler(async (req, res) => {
   const { action, duration, mutedUntil: customMutedUntil } = req.body || {};
 
   if (!mongoose.Types.ObjectId.isValid(targetUserId)) {
-    throw new ErrorHandler(400, "Invalid User ID");
+    throw new ErrorHandler(400, "Invalid User Id");
   }
 
   if (targetUserId === loggedInUserId.toString()) {
     throw new ErrorHandler(400, "You cannot mute yourself");
   }
 
+  if (action !== undefined && action !== "mute" && action !== "unmute") {
+    throw new ErrorHandler(400, "Invalid mute action");
+  }
+
   const targetExists = await userModel.exists({ _id: targetUserId });
   if (!targetExists) {
     throw new ErrorHandler(404, "Contact not found");
-  }
+  };
 
   const targetObjectId = new mongoose.Types.ObjectId(targetUserId);
   const now = new Date();
 
   let isMuted = false;
   let mutedUntil = null;
-  // Case A: Explicit unmuting the user
+
+  // Case A: Explicit unmute
   if (action === "unmute" || duration === "off") {
-    await userModel.findByIdAndUpdate(loggedInUserId,
-      {
-        $pull: { mutedChats: { userId: targetObjectId } }
-      }
+    await userChatPreferenceModel.findOneAndUpdate(
+      { userId: loggedInUserId, targetId: targetObjectId },
+      { $set: { isMuted: false, mutedUntil: null, mutedAt: null } }
     )
-  } else if (!duration && !customMutedUntil) {
-    // Case B: Pure 1-click toggle (no duration sent) — atomically unmute if actively muted.
-    const unmutedDoc = await userModel.findOneAndUpdate(
+  } else if (action === undefined && !duration && !customMutedUntil) {
+    // Case B: Pure 1-click toggle (no action/duration sent) — unmute only if actively muted
+    const unmutedPref = await userChatPreferenceModel.findOneAndUpdate(
       {
-        _id: loggedInUserId,
-        mutedChats: {
-          $elemMatch: {
-            userId: targetObjectId,
-            $or: [{ mutedUntil: null }, { mutedUntil: { $gt: now } }]
-          }
-        }
+        userId: loggedInUserId,
+        targetId: targetObjectId,
+        isMuted: true,
+        $or: [{ mutedUntil: null }, { mutedUntil: { $gt: now } }]
       },
       {
-        $pull: { mutedChats: { userId: targetObjectId } }
+        $set: { isMuted: false, mutedUntil: null, mutedAt: null }
       },
-      { new: true, select: "mutedChats" }
-    )
-    if (!unmutedDoc) {
-      // Not actively muted -> atomically mute Always in a single pipeline write
-      await userModel.findOneAndUpdate(
-        { _id: loggedInUserId },
-        [
-          {
-            $set: {
-              mutedChats: {
-                $concatArrays: [
-                  {
-                    $filter: {
-                      input: { $ifNull: ["$mutedChats", []] },
-                      as: "m",
-                      cond: { $ne: ["$$m.userId", targetObjectId] }
-                    }
-                  },
-                  [{ userId: targetObjectId, mutedUntil: null, mutedAt: now }]
-                ]
-              }
-            }
-          }
-        ],
-        { new: true, updatePipeline: true }
-      )
+      { new: true }
+    );
+
+    if (!unmutedPref) {
+      await upsertPreferenceSafe(loggedInUserId, targetObjectId, {
+        isMuted: true,
+        mutedUntil: null,
+        mutedAt: now
+      });
       isMuted = true;
       mutedUntil = null;
     }
   } else {
-    // Case C: Explicit timed/always mute ("8h" | "1w" | "always" | "custom")
-    const selectedDuration = duration || "always";
+    // Case C: Explicit mute ("mute" action or "8h" | "1w" | "always" | "custom")
+    const selectedDuration = duration || (customMutedUntil ? "custom" : "always");
+
     if (selectedDuration === "8h") {
       mutedUntil = new Date(Date.now() + 8 * 60 * 60 * 1000);
     } else if (selectedDuration === "1w") {
       mutedUntil = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
     } else if (selectedDuration === "custom") {
-      const parseDate = new Date(customMutedUntil);
-      if (!customMutedUntil || Number.isNaN(parseDate.getTime()) || parseDate <= now) {
+      const parsedDate = new Date(customMutedUntil);
+      if (!customMutedUntil || Number.isNaN(parsedDate.getTime()) || parsedDate <= now) {
         throw new ErrorHandler(400, "Please provide a valid future mute date/time");
       }
-      mutedUntil = parseDate;
+      mutedUntil = parsedDate;
     } else if (selectedDuration === "always") {
-      mutedUntil = null
+      mutedUntil = null;
     } else {
-      throw new ErrorHandler(400, "Invalid mute duration");
+      throw new ErrorHandler(400, "Invalid Mute Duration");
     }
 
-    // Single atomic pipeline write: strip any old entry + append new entry (zero duplicate window)
-    await userModel.findOneAndUpdate(
-      { _id: loggedInUserId },
-      [
-        {
-          $set: {
-            mutedChats: {
-              $concatArrays: [
-                {
-                  $filter: {
-                    input: { $ifNull: ["$mutedChats", []] },
-                    as: "m",
-                    cond: { $ne: ["$$m.userId", targetObjectId] },
-                  },
-                },
-                [{ userId: targetObjectId, mutedUntil, mutedAt: now }],
-              ],
-            },
-          },
-        },
-      ],
-      { new: true, updatePipeline: true }
-    );
+    await upsertPreferenceSafe(loggedInUserId, targetObjectId, {
+      isMuted: true,
+      mutedUntil,
+      mutedAt: now
+    });
     isMuted = true;
   }
 
@@ -750,4 +680,68 @@ const unsubscribePush = expressAsyncHandler(async (req, res) => {
   new ApiResponse(200, true, "Push notifications disabled", { subscribed: false }).send(res);
 });
 
-export { registerUser, loginUser, logoutUser, getLoggedInUser, getAllUsers, getAllUsersWithMetadata, getAvatarPreSignedUrl, updateProfile, abortAvatarUpload, getProfileOptions, togglePinChat, toggleMuteChat, getVapidPublicKey, subscribePush, unsubscribePush };
+
+//& @desc    Search registered users globally across DB (returns enriched Sidebar contact cards)
+//& @route   GET /api/v1/users/search?q=...&limit=20
+//& @access  Private
+const searchUsers = expressAsyncHandler(async (req, res) => {
+  const loggedInUserId = req.user._id;
+  const q = (req.query.q || "").trim();
+  const limit = Math.min(30, Math.max(1, parseInt(req.query.limit) || 20));
+
+  if (!q) {
+    return new ApiResponse(200, true, "Users fetched", []).send(res);
+  }
+
+  const regex = new RegExp(escapeRegex(q), "i");
+  const matchedUsers = await userModel
+    .find({
+      _id: { $ne: loggedInUserId },
+      $or: [{ username: regex }, { fullname: regex }]
+    })
+    .select(USER_CARD_SELECT)
+    .limit(limit)
+    .lean();
+
+  const enriched = await enrichUsersWithMetadata(loggedInUserId, matchedUsers);
+
+  enriched.sort((a, b) => {
+    if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+    const timeA = a.lastMessage?.createdAt
+      ? new Date(a.lastMessage.createdAt).getTime()
+      : 0;
+    const timeB = b.lastMessage?.createdAt
+      ? new Date(b.lastMessage.createdAt).getTime()
+      : 0;
+    if (timeA !== timeB) return timeB - timeA;
+    return (a.fullname || "").localeCompare(b.fullname || "");
+  });
+
+  new ApiResponse(200, true, "Matching contacts fetched", enriched).send(res);
+});
+
+//& @desc    Fetch single enriched contact card (for live stranger messages or push deep-link)
+//& @route   GET /api/v1/users/contact/:targetUserId
+//& @access  Private
+const getContactById = expressAsyncHandler(async (req, res) => {
+  const loggedInUserId = req.user._id;
+  const { targetUserId } = req.params;
+
+  if (!mongoose.Types.ObjectId.isValid(targetUserId)) {
+    throw new ErrorHandler(400, "Invalid User ID");
+  }
+
+  const targetUser = await userModel
+    .findById(targetUserId)
+    .select(USER_CARD_SELECT)
+    .lean();
+
+  if (!targetUser) {
+    throw new ErrorHandler(404, "Contact not found");
+  }
+
+  const [enriched] = await enrichUsersWithMetadata(loggedInUserId, [targetUser]);
+  new ApiResponse(200, true, "Contact fetched", enriched).send(res);
+});
+
+export { registerUser, loginUser, logoutUser, getLoggedInUser, getAllUsers, getAllUsersWithMetadata, getAvatarPreSignedUrl, updateProfile, abortAvatarUpload, getProfileOptions, togglePinChat, toggleMuteChat, getVapidPublicKey, subscribePush, unsubscribePush, searchUsers, getContactById };

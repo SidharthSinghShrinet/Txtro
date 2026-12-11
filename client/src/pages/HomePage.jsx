@@ -12,7 +12,7 @@ import { useSocket } from '../context/SocketContext';
 import { useGlobalMessageSearch } from '../hooks/useGlobalMessageSearch';
 import { useStarredMessages } from '../hooks/useStarredMessages';
 import toast from 'react-hot-toast';
-import { getAllUsersWithMetadataApi, getMessagesApi, sendMessageApi, toggleReactionApi, toggleStarMessageApi, togglePinChatApi, toggleMuteChatApi, forwardMessageApi, deleteForMeApi, deleteForEveryoneApi, editMessageApi, updateProfileApi, abortAvatarUploadApi, getProfileOptionsApi } from '../api/api';
+import { getAllUsersWithMetadataApi, searchUsersApi, getContactByIdApi, getMessagesApi, sendMessageApi, toggleReactionApi, toggleStarMessageApi, togglePinChatApi, toggleMuteChatApi, forwardMessageApi, deleteForMeApi, deleteForEveryoneApi, editMessageApi, updateProfileApi, abortAvatarUploadApi, getProfileOptionsApi } from '../api/api';
 import { sortContactsByPinAndActivity, syncServerClock, getTrueNowMs, isContactMutedActive } from '../utils/chatPreferences';
 import { useEffect } from 'react';
 import { uploadFilesDirectlyToCloud, uploadAvatarDirectlyToCloud } from '../utils/fileUpload';
@@ -98,11 +98,26 @@ function HomePage() {
 
     //All users
     const [users, setUsers] = useState([]);
+    const [usersPage, setUsersPage] = useState(1);
+    const [hasMoreUsers, setHasMoreUsers] = useState(false);
+    const [isLoadingMoreUsers, setIsLoadingMoreUsers] = useState(false);
+    const [remoteSearchedUsers, setRemoteSearchedUsers] = useState([]);
+    const [isSearchingContacts, setIsSearchingContacts] = useState(false);
     const [isPushEnabled, setIsPushEnabled] = useState(false);
     const [isPushLoading, setIsPushLoading] = useState(false);
     const usersRef = useRef(users);
     usersRef.current = users;
     const handleSelectUserRef = useRef(null);
+    const contactSearchAbortRef = useRef(null);
+
+    const upsertContactInList = (prevList, contactObj, patch = {}) => {
+        if (!contactObj?._id) return prevList;
+        const exists = prevList.some((u) => u._id === contactObj._id);
+        const nextList = exists
+            ? prevList.map((u) => (u._id === contactObj._id ? { ...u, ...patch } : u))
+            : [{ ...contactObj, ...patch }, ...prevList];
+        return sortContactsByPinAndActivity(nextList);
+    };
 
     // Load saved drafts from IndexedDB on initial mount
     useEffect(() => {
@@ -117,21 +132,34 @@ function HomePage() {
         loadDrafts();
     }, []);
 
-    // Sample contacts (Replace with your actual users from GET /api/v1/users/all)
+    // Fetch Conversation-First Sidebar contacts (Page 1) & resolve cold push deep-link
     useEffect(() => {
         async function getAllUsers() {
             try {
-                const response = await getAllUsersWithMetadataApi();
-                console.log(response)
+                const response = await getAllUsersWithMetadataApi(1, 20);
                 if (response?.status === 200) {
                     syncServerClock(response?.headers?.date);
                     const fetchedUsers = response?.data?.data || [];
+                    const pagination = response?.data?.pagination;
                     setUsers(fetchedUsers);
+                    setUsersPage(pagination?.page || 1);
+                    setHasMoreUsers(Boolean(pagination?.hasMore));
 
                     // Feature 21: Deep-link directly to sender chat when opened from lock-screen notification
                     const chatIdFromUrl = new URLSearchParams(window.location.search).get("chat");
                     if (chatIdFromUrl) {
-                        const target = fetchedUsers.find((u) => u._id === chatIdFromUrl);
+                        let target = fetchedUsers.find((u) => u._id === chatIdFromUrl);
+                        if (!target) {
+                            try {
+                                const contactRes = await getContactByIdApi(chatIdFromUrl);
+                                target = contactRes?.data?.data || null;
+                                if (target) {
+                                    setUsers((prev) => upsertContactInList(prev, target));
+                                }
+                            } catch {
+                                // Contact unavailable; ignore deep link safely
+                            }
+                        }
                         if (target) {
                             setSelectedUser(target);
                             clearChatNotifications(target._id);
@@ -146,6 +174,94 @@ function HomePage() {
         }
         getAllUsers();
     }, []);
+
+    const handleLoadMoreUsers = async () => {
+        if (!hasMoreUsers || isLoadingMoreUsers) return;
+        setIsLoadingMoreUsers(true);
+        try {
+            const nextPage = usersPage + 1;
+            const response = await getAllUsersWithMetadataApi(nextPage, 20);
+            if (response?.status === 200) {
+                syncServerClock(response?.headers?.date);
+                const nextBatch = response?.data?.data || [];
+                const pagination = response?.data?.pagination;
+                setUsers((prev) => {
+                    const existingIds = new Set(prev.map((u) => u._id));
+                    const uniqueIncoming = nextBatch.filter((u) => !existingIds.has(u._id));
+                    return sortContactsByPinAndActivity([...prev, ...uniqueIncoming]);
+                });
+                setUsersPage(pagination?.page || nextPage);
+                setHasMoreUsers(Boolean(pagination?.hasMore));
+            }
+        } catch (error) {
+            toast.error(error?.response?.data?.message || "Failed to load more chats");
+        } finally {
+            setIsLoadingMoreUsers(false);
+        }
+    };
+
+    // Task 2: Debounced Backend User Search across all registered users
+    const executeContactSearch = async (queryStr) => {
+        const trimmed = (queryStr || "").trim();
+        if (contactSearchAbortRef.current) {
+            contactSearchAbortRef.current.abort();
+        }
+        if (!trimmed) {
+            setRemoteSearchedUsers([]);
+            setIsSearchingContacts(false);
+            return;
+        }
+        const controller = new AbortController();
+        contactSearchAbortRef.current = controller;
+        setIsSearchingContacts(true);
+        try {
+            const res = await searchUsersApi(trimmed, 20, controller.signal);
+            setRemoteSearchedUsers(res?.data?.data || []);
+        } catch (err) {
+            if (err?.name !== "CanceledError" && err?.name !== "AbortError") {
+                console.warn("Contact search failed:", err);
+            }
+        } finally {
+            if (contactSearchAbortRef.current === controller) {
+                setIsSearchingContacts(false);
+            }
+        }
+    };
+
+    useEffect(() => {
+        const trimmed = searchQuery.trim();
+        if (!trimmed) {
+            if (contactSearchAbortRef.current) contactSearchAbortRef.current.abort();
+            setRemoteSearchedUsers([]);
+            setIsSearchingContacts(false);
+            return;
+        }
+        setIsSearchingContacts(true);
+        const timer = setTimeout(() => {
+            executeContactSearch(trimmed);
+        }, 250);
+        return () => {
+            clearTimeout(timer);
+        };
+    }, [searchQuery]);
+
+    // Task 2: Watch active chat user's presence live (auto-recovers on reconnect)
+    useEffect(() => {
+        const targetId = selectedUser?._id;
+        if (!socket || !targetId) return;
+
+        const watchCurrent = () => {
+            socket.emit("watchUser", targetId);
+        };
+
+        watchCurrent();
+        socket.on("connect", watchCurrent);
+
+        return () => {
+            socket.off("connect", watchCurrent);
+            socket.emit("unwatchUser", targetId);
+        };
+    }, [socket, selectedUser?._id]);
 
     // Feature 21: Sync existing Web Push subscription state on login/mount
     useEffect(() => {
@@ -186,9 +302,21 @@ function HomePage() {
     // Feature 21: Jump straight to sender chat when tapping notification while app is open in background
     useEffect(() => {
         if (!("serviceWorker" in navigator)) return;
-        const handleSwMessage = (event) => {
+        const handleSwMessage = async (event) => {
             if (event.data?.type === "NOTIFICATION_CLICK" && event.data?.senderId) {
-                const target = usersRef.current.find((u) => u._id === event.data.senderId);
+                const senderId = event.data.senderId;
+                let target = usersRef.current.find((u) => u._id === senderId);
+                if (!target) {
+                    try {
+                        const contactRes = await getContactByIdApi(senderId);
+                        target = contactRes?.data?.data || null;
+                        if (target) {
+                            setUsers((prev) => upsertContactInList(prev, target));
+                        }
+                    } catch {
+                        // Ignore unavailable contact
+                    }
+                }
                 if (target && handleSelectUserRef.current) {
                     handleSelectUserRef.current(target);
                 }
@@ -668,14 +796,13 @@ function HomePage() {
         // Instantly push optimistic bubble into chat stream
         setMessages((prev) => [...prev, optimisticMessage]);
 
-        // Capture previous lastMessage before optimistic update for clean rollback on error
+        // Capture previous lastMessage / sidebar presence before optimistic update for clean rollback on error
+        const wasInSidebar = users.some((u) => u._id === selectedUser._id);
         const previousLastMessage = users.find((u) => u._id === selectedUser._id)?.lastMessage;
 
-        // Optimistically update last message in sidebar (keeping pinned chats locked at top)
+        // Optimistically insert/update last message in sidebar (keeping pinned chats locked at top)
         setUsers((prev) =>
-            sortContactsByPinAndActivity(
-                prev.map((u) => (u._id === selectedUser._id ? { ...u, lastMessage: optimisticMessage } : u))
-            )
+            upsertContactInList(prev, selectedUser, { lastMessage: optimisticMessage })
         );
 
         try {
@@ -720,9 +847,9 @@ function HomePage() {
                     return prev.map((msg) => (msg._id === tempId ? confirmedMsg : msg));
                 });
 
-                // Update sidebar with confirmed message
+                // Update sidebar with confirmed message (inserts new searched contacts automatically)
                 setUsers((prev) =>
-                    prev.map((u) => (u._id === selectedUser._id ? { ...u, lastMessage: confirmedMsg } : u))
+                    upsertContactInList(prev, selectedUser, { lastMessage: confirmedMsg })
                 );
 
                 // Live-sync confirmed outgoing message into active global search results
@@ -743,9 +870,13 @@ function HomePage() {
                 }
             });
 
-            // Revert optimistic lastMessage in sidebar so failed message never lingers as ghost
+            // Revert optimistic lastMessage in sidebar (or remove if contact was newly searched)
             setUsers((prev) =>
-                prev.map((u) => (u._id === selectedUser._id ? { ...u, lastMessage: previousLastMessage } : u))
+                wasInSidebar
+                    ? sortContactsByPinAndActivity(
+                        prev.map((u) => (u._id === selectedUser._id ? { ...u, lastMessage: previousLastMessage } : u))
+                    )
+                    : prev.filter((u) => u._id !== selectedUser._id)
             );
 
             if (error?.message === "Upload aborted by user") {
@@ -1114,25 +1245,45 @@ function HomePage() {
                 }
             }
 
-            // Update lastMessage and unreadCount in sidebar (keeping pinned chats locked at top)
-            setUsers((prevUsers) =>
-                sortContactsByPinAndActivity(
-                    prevUsers.map((u) => {
-                        if (u._id === contactId) {
-                            return {
-                                ...u,
+            // Update lastMessage & unreadCount in sidebar, or fetch & prepend if sender is new
+            const isKnownContact = usersRef.current.some((u) => u._id === contactId);
+            if (isKnownContact) {
+                setUsers((prevUsers) =>
+                    sortContactsByPinAndActivity(
+                        prevUsers.map((u) => {
+                            if (u._id === contactId) {
+                                return {
+                                    ...u,
+                                    lastMessage: incomingMessage,
+                                    unreadCount: isFromMe
+                                        ? (u.unreadCount || 0)
+                                        : isChatOpen
+                                            ? 0
+                                            : (u.unreadCount || 0) + 1,
+                                };
+                            }
+                            return u;
+                        })
+                    )
+                );
+            } else if (contactId) {
+                getContactByIdApi(contactId)
+                    .then((res) => {
+                        const freshContact = res?.data?.data;
+                        if (!freshContact) return;
+                        setUsers((prevUsers) =>
+                            upsertContactInList(prevUsers, freshContact, {
                                 lastMessage: incomingMessage,
                                 unreadCount: isFromMe
-                                    ? (u.unreadCount || 0)
+                                    ? 0
                                     : isChatOpen
                                         ? 0
-                                        : (u.unreadCount || 0) + 1,
-                            };
-                        }
-                        return u;
+                                        : Math.max(1, freshContact.unreadCount || 1),
+                            })
+                        );
                     })
-                )
-            );
+                    .catch(() => { });
+            }
         };
 
         const handleUserTyping = ({ senderId }) => {
@@ -1438,17 +1589,13 @@ function HomePage() {
         setPendingJumpMessageId(msg._id);
     };
 
-    // Feature 18: Pin / Unpin Chat (Max 3, Optimistic UI + Rollback)
+    // Feature 18 / Rollout 3.5: Pin / Unpin Chat (Unlimited pins, explicit action + Optimistic UI + Rollback)
     const handleTogglePin = async (targetUserId) => {
         if (!targetUserId) return;
-        const targetContact = users.find((u) => u._id === targetUserId);
+        const targetContact =
+            users.find((u) => u._id === targetUserId) ||
+            remoteSearchedUsers.find((u) => u._id === targetUserId);
         const currentlyPinned = Boolean(targetContact?.isPinned);
-        const pinnedCount = users.filter((u) => u.isPinned).length;
-
-        if (!currentlyPinned && pinnedCount >= 3) {
-            toast.error("You can pin up to 3 chats. Unpin one first.");
-            return;
-        }
 
         const previousUsers = [...users];
         const previousSelected = selectedUser;
@@ -1471,17 +1618,16 @@ function HomePage() {
         }
 
         try {
-            const res = await togglePinChatApi(targetUserId);
+            const res = await togglePinChatApi(targetUserId, {
+                action: nextPinned ? "pin" : "unpin",
+            });
             const serverData = res?.data?.data;
             if (serverData) {
                 setUsers((prev) =>
-                    sortContactsByPinAndActivity(
-                        prev.map((u) =>
-                            u._id === targetUserId
-                                ? { ...u, isPinned: serverData.isPinned, pinnedAt: serverData.pinnedAt }
-                                : u
-                        )
-                    )
+                    upsertContactInList(prev, targetContact || { _id: targetUserId }, {
+                        isPinned: serverData.isPinned,
+                        pinnedAt: serverData.pinnedAt,
+                    })
                 );
                 if (selectedUser?._id === targetUserId) {
                     setSelectedUser((prev) =>
@@ -1680,7 +1826,14 @@ function HomePage() {
         };
     }, [users, socket]);
 
-    const filteredUsers = users.filter((u) => u?.fullname?.toLowerCase().includes(searchQuery.toLowerCase()) || u?.username?.toLowerCase().includes(searchQuery.toLowerCase()))
+    const filteredLocalUsers = users.filter((u) => u?.fullname?.toLowerCase().includes(searchQuery.toLowerCase()) || u?.username?.toLowerCase().includes(searchQuery.toLowerCase()));
+    const localMatchIds = new Set(filteredLocalUsers.map((u) => u._id));
+    const filteredUsers = searchQuery.trim()
+        ? [
+            ...filteredLocalUsers,
+            ...remoteSearchedUsers.filter((u) => !localMatchIds.has(u._id)),
+        ]
+        : users;
 
     return (
         <div className="fixed inset-0 w-full h-full flex bg-slate-50 dark:bg-slate-950 overflow-hidden select-none transition-colors duration-200">
@@ -1706,6 +1859,7 @@ function HomePage() {
                         onSearchKeyDown={(e) => {
                             if (e.key === 'Enter') {
                                 triggerImmediateSearch();
+                                executeContactSearch(searchQuery);
                             }
                         }}
                         onClearSearch={() => setSearchQuery('')}
@@ -1737,6 +1891,10 @@ function HomePage() {
                         onOpenMuteModal={setMuteModalContact}
                         onUnmuteChat={handleUnmuteChat}
                         onQuickToggleMute={handleQuickToggleMute}
+                        hasMoreUsers={hasMoreUsers}
+                        isLoadingMoreUsers={isLoadingMoreUsers}
+                        onLoadMoreUsers={handleLoadMoreUsers}
+                        isSearchingContacts={isSearchingContacts}
                     />
                 </div>
 

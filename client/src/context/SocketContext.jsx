@@ -34,8 +34,20 @@ export const SocketProvider = ({ children }) => {
             setSocket(newSocket);
 
             newSocket.on("getOnlineUsers", (users) => {
-                setOnlineUsers(users);
+                setOnlineUsers(users || []);
             });
+
+            // Task 2 (Scoped Presence): Keep onlineUsers synced incrementally via targeted presence rooms
+            const handleUserStatusUpdate = ({ userId: targetId, isOnline }) => {
+                if (!targetId) return;
+                setOnlineUsers((prev) => {
+                    if (isOnline) {
+                        return prev.includes(targetId) ? prev : [...prev, targetId];
+                    }
+                    return prev.filter((id) => id !== targetId);
+                });
+            };
+            newSocket.on("userStatusUpdate", handleUserStatusUpdate);
 
             // Feature 21: Track whether user is actively focused on Txtro to suppress lock-screen pushes
             const sendVisibility = () => {
@@ -54,11 +66,14 @@ export const SocketProvider = ({ children }) => {
                 window.removeEventListener("focus", sendVisibility);
                 window.removeEventListener("blur", sendVisibility);
                 newSocket.off("connect", sendVisibility);
+                newSocket.off("getOnlineUsers");
+                newSocket.off("userStatusUpdate", handleUserStatusUpdate);
                 newSocket.close();
                 setSocket(null);
             }
         }
         else {
+            setOnlineUsers([]);
             if (socket) {
                 socket.close();
                 setSocket(null);
